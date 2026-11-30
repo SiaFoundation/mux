@@ -862,6 +862,50 @@ func TestDelayedFramesAfterClose(t *testing.T) {
 	})
 }
 
+// TestFramesUntilPeerReadsClose ensures that a closed stream stays tracked for
+// as long as frames for it keep arriving. The peer keeps writing until its
+// readLoop reads our flagLast frame, which can take longer than
+// closingStreamCleanupInterval if its readLoop is blocked.
+func TestFramesUntilPeerReadsClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// the peer never reads, so it never sees our flagLast frame
+		m, peer := newPipeMux(t)
+
+		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst, 1))
+		s, err := m.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		} else if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// the peer keeps writing for longer than the cleanup interval
+		for i := range 10 {
+			time.Sleep(closingStreamCleanupInterval / 2)
+			peer.writeFrames(t, encodeFrame(s.id, 0, byte(i)))
+			synctest.Wait() // let readLoop handle the frame
+			m.mu.Lock()
+			err := m.err
+			m.mu.Unlock()
+			if err != nil {
+				t.Fatalf("frame %v: %v", i, err)
+			}
+		}
+
+		// once the peer stops writing, the stream should expire. The first
+		// prune that can drop it runs up to twice the interval later.
+		time.Sleep(2*closingStreamCleanupInterval + time.Second)
+		m.mu.Lock()
+		_, ok := m.closingStreams[s.id]
+		m.mu.Unlock()
+		if ok {
+			t.Fatal("expected closed stream to expire after the peer stopped writing")
+		}
+	})
+}
+
 // TestPruneClosedStreams checks that closing streams are pruned after
 // closingStreamCleanupInterval, not counting time that readLoop spends blocked
 // in consumeFrame.

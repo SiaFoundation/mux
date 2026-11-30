@@ -36,11 +36,9 @@ var (
 
 const (
 	// closingStreamCleanupInterval is the time after which a closed stream will
-	// no longer be tracked as closing. After that time, receiving a frame for
-	// that stream will lead to an immediate closure of the mux. It is measured
-	// with m.readClock, so time that readLoop spends blocked in consumeFrame
-	// does not count. Time that the peer's readLoop spends blocked (delaying
-	// its receipt of our flagLast frame) still counts.
+	// no longer be tracked as closing, measured on m.readClock since the close
+	// or the latest frame for the stream. After that time, receiving a frame
+	// for that stream will lead to an immediate closure of the mux.
 	closingStreamCleanupInterval = time.Minute
 
 	// maxClosedFrames is the maximum number of frames to accept for a closed
@@ -85,17 +83,17 @@ type Mux struct {
 // closingStream is used to track streams that have been closed, by us or by
 // the peer, until either
 // - frameCount exceeds maxClosedFrames
-// - closingStreamCleanupInterval has passed
+// - closingStreamCleanupInterval has passed without a frame for the stream
 //
 // Frames that arrive for a closing stream are discarded.
 type closingStream struct {
 	frameCount uint16
-	closed     time.Duration // m.readClock time
+	lastActive time.Duration // m.readClock time of the close or the latest frame
 }
 
 // addClosingStream starts tracking id as closing. The caller must hold m.mu.
 func (m *Mux) addClosingStream(id uint32) {
-	m.closingStreams[id] = closingStream{closed: m.readClock.now()}
+	m.closingStreams[id] = closingStream{lastActive: m.readClock.now()}
 }
 
 // A readClock measures time during which readLoop is not blocked in
@@ -346,7 +344,7 @@ func (m *Mux) pruneClosedStreams() {
 	defer m.mu.Unlock()
 	now := m.readClock.now()
 	for id, cs := range m.closingStreams {
-		if now-cs.closed > closingStreamCleanupInterval {
+		if now-cs.lastActive > closingStreamCleanupInterval {
 			delete(m.closingStreams, id)
 		}
 	}
@@ -422,6 +420,7 @@ func (m *Mux) readLoop() {
 				// flagFirst on more than one frame when Writes race, and such
 				// a frame must not reopen the stream.
 				cs.frameCount++
+				cs.lastActive = m.readClock.now() // the peer may not have read our flagLast yet
 				m.closingStreams[h.id] = cs
 				if cs.frameCount >= maxClosedFrames {
 					m.mu.Unlock()
