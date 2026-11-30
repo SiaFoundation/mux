@@ -906,6 +906,43 @@ func TestFramesUntilPeerReadsClose(t *testing.T) {
 	})
 }
 
+// TestPeerCloseAfterPrune ensures that the peer's flagLast frame for a stream
+// that we closed and stopped tracking is discarded, while a data frame for it
+// still closes the mux. The peer can close the stream long after we did if its
+// readLoop is blocked until a timeout fires.
+func TestPeerCloseAfterPrune(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+
+		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst, 1))
+		s, err := m.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		} else if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// the peer closes the stream after we have stopped tracking it
+		time.Sleep(3 * closingStreamCleanupInterval)
+		peer.writeFrames(t, encodeFrame(s.id, flagLast))
+		synctest.Wait() // let readLoop handle the frame
+		m.mu.Lock()
+		err = m.err
+		m.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// a data frame for the stream is still an error
+		peer.writeFrames(t, encodeFrame(s.id, 0, 1))
+		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
+			t.Fatalf("expected ErrUnknownStream, got %v", err)
+		}
+	})
+}
+
 // TestPruneClosedStreams checks that closing streams are pruned after
 // closingStreamCleanupInterval, not counting time that readLoop spends blocked
 // in consumeFrame.

@@ -38,7 +38,8 @@ const (
 	// closingStreamCleanupInterval is the time after which a closed stream will
 	// no longer be tracked as closing, measured on m.readClock since the close
 	// or the latest frame for the stream. After that time, receiving a frame
-	// for that stream will lead to an immediate closure of the mux.
+	// other than the peer's flagLast for that stream will lead to an immediate
+	// closure of the mux.
 	closingStreamCleanupInterval = time.Minute
 
 	// maxClosedFrames is the maximum number of frames to accept for a closed
@@ -427,6 +428,13 @@ func (m *Mux) readLoop() {
 					m.setErr(ErrStreamFlood)
 					return
 				}
+				m.mu.Unlock()
+				continue
+			}
+			if h.flags == flagLast && h.length == 0 {
+				// the peer can close a stream long after we closed it and
+				// stopped tracking it, e.g. when its readLoop is blocked until
+				// a timeout fires. The frame carries no data, so discard it.
 				m.mu.Unlock()
 				continue
 			}
