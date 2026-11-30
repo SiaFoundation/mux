@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -241,8 +242,8 @@ func (m *Mux) writeLoop() {
 		// normal frame ready to send, in which case we don't need a keepalive
 		if len(m.writeBuf) == 0 {
 			if m.remKeepalives--; m.remKeepalives == 0 {
+				m.setErrLocked(ErrInactiveConn)
 				m.mu.Unlock()
-				m.setErr(ErrInactiveConn)
 				return
 			}
 			m.writeBuf = appendFrame(m.writeBuf[:0], frameHeader{id: idKeepalive}, nil)
@@ -258,20 +259,31 @@ func (m *Mux) writeLoop() {
 			if len(m.covertBuf) > 0 && len(pad) > 1 {
 				pad[0] = 0b10 // sentinel byte; see packetReader
 				n := copy(pad[1:], m.covertBuf)
-				m.covertBuf = append(m.covertBuf[:0], m.covertBuf[n:]...)
+				rest := m.covertBuf[n:]
+				// Close may have grown covertBuf past its initial capacity
+				if initCap := m.settings.maxPayloadSize() * 2; cap(m.covertBuf) > initCap && len(rest) <= initCap {
+					m.covertBuf = make([]byte, 0, initCap) // free memory
+				}
+				m.covertBuf = append(m.covertBuf[:0], rest...)
 			}
 		}
 		// split into packets and encrypt
 		//
 		// NOTE: Close appends flagLast frames without waiting for buffer
-		// space, so writeBuf can exceed the size bufferFrame allows
+		// space, so writeBuf can exceed the size bufferFrame allows. Encrypt
+		// such a writeBuf into a temporary buffer rather than keep a larger
+		// one around.
+		packets := buf
 		if n := len(m.writeBuf) / m.settings.maxFrameSize() * m.settings.PacketSize; n > len(buf) {
-			buf = make([]byte, n)
+			packets = make([]byte, n)
 		}
-		packets := encryptPackets(buf, m.writeBuf, m.settings.PacketSize, m.cipher)
+		packets = encryptPackets(packets, m.writeBuf, m.settings.PacketSize, m.cipher)
 
 		// clear writeBuf and wake at most one bufferFrame call
 		m.writeBuf = m.writeBuf[:0]
+		if initCap := m.settings.maxFrameSize() * 10; cap(m.writeBuf) > initCap {
+			m.writeBuf = make([]byte, 0, initCap) // free memory
+		}
 		m.bufferCond.Signal()
 		m.mu.Unlock()
 
@@ -370,8 +382,8 @@ func (m *Mux) readLoop() {
 				cs.frameCount++
 				m.closingStreams[h.id] = cs
 				if cs.frameCount >= maxClosedFrames {
+					m.setErrLocked(ErrStreamFlood)
 					m.mu.Unlock()
-					m.setErr(ErrStreamFlood)
 					return
 				}
 				m.mu.Unlock()
@@ -379,15 +391,15 @@ func (m *Mux) readLoop() {
 			}
 			if h.flags&flagFirst == 0 {
 				// received a frame for a stream that we don't know at all
+				m.setErrLocked(ErrUnknownStream)
 				m.mu.Unlock()
-				m.setErr(ErrUnknownStream)
 				return
 			}
 			// create a new stream
 			const maxStreams = 1 << 20
 			if len(m.streams) > maxStreams {
+				m.setErrLocked(fmt.Errorf("exceeded concurrent stream limit (%v streams)", maxStreams))
 				m.mu.Unlock()
-				m.setErr(fmt.Errorf("exceeded concurrent stream limit (%v streams)", maxStreams))
 				return
 			}
 			// If the mux is already dying, do not register a new stream.
@@ -720,8 +732,8 @@ func (s *Stream) Write(p []byte) (n int, err error) {
 // is sent after any frames already buffered for the Stream. If too many
 // flagLast frames are already waiting for a peer that is not reading, Close
 // closes the Mux and returns ErrWriteBacklog. If the peer has already closed
-// the Stream, Close returns nil, sends nothing, and
-// the Stream keeps the error the peer closed it with.
+// the Stream, Close returns nil, sends nothing, and the Stream keeps the error
+// the peer closed it with.
 func (s *Stream) Close() error {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
@@ -761,6 +773,9 @@ func (s *Stream) Close() error {
 	if len(*buf)+frameHeaderSize > maxBufSize+maxQueuedCloseFrames*frameHeaderSize {
 		return s.m.setErrLocked(ErrWriteBacklog)
 	}
+	// appendFrame never grows buf, so that only Close can buffer frames beyond
+	// the capacity newMux allocates
+	*buf = slices.Grow(*buf, frameHeaderSize)
 	*buf = appendFrame(*buf, frameHeader{id: s.id, flags: flagLast}, nil)
 	s.m.addClosingStream(s.id)
 	s.m.cond.Broadcast() // wake writeLoop

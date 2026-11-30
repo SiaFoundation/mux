@@ -1383,7 +1383,8 @@ func TestCloseWriteBacklog(t *testing.T) {
 
 // TestCloseWithFullBuffer ensures that Close does not block when the write
 // buffer is full, and that once the peer resumes reading, every closed stream
-// sends its frames followed by exactly one flagLast frame, in close order.
+// sends its frames followed by exactly one flagLast frame, in close order,
+// after which the buffer is back to its initial capacity.
 func TestCloseWithFullBuffer(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1412,12 +1413,22 @@ func TestCloseWithFullBuffer(t *testing.T) {
 					}
 					expFlags[streams[i].id] = flagFirst
 				}
+				bufCap := func() int {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					b, _ := m.writeBufFor(streams[0].covert)
+					return cap(*b)
+				}
+				initCap := bufCap()
 				for _, s := range streams {
 					if err := s.Close(); err != nil {
 						t.Fatal(err)
 					} else if err := s.Close(); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if bufCap() <= initCap {
+					t.Fatal("Close did not grow the buffer")
 				}
 				// keepalives provide the padding for covert frames
 				var closed int
@@ -1449,6 +1460,11 @@ func TestCloseWithFullBuffer(t *testing.T) {
 				h, p, _, err := peer.nextFrame(buf)
 				if err != nil || h.id != bs.id || !bytes.Equal(p, []byte{2}) {
 					t.Fatalf("expected background stream frame after flagLast frames, got %+v, %x, %v", h, p, err)
+				}
+
+				// the writeLoop shrinks the buffer back to its initial capacity
+				if c := bufCap(); c != initCap {
+					t.Fatalf("expected buffer capacity %v, got %v", initCap, c)
 				}
 			})
 		})
