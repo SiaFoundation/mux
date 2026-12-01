@@ -507,8 +507,12 @@ func (m *Mux) peerClosedStream(s *Stream, h frameHeader, payload []byte) {
 	s.cond.Broadcast() // wake Read
 	s.cond.L.Unlock()
 
-	delete(m.streams, s.id)
-	m.addClosingStream(s.id)
+	// a stream that has not been accepted yet stays in m.streams so that
+	// AcceptStream can return it; AcceptStream deletes it
+	if !s.needAccept {
+		delete(m.streams, s.id)
+		m.addClosingStream(s.id)
+	}
 	m.bufferCond.Broadcast() // wake Write so it can observe s.err
 }
 
@@ -532,6 +536,14 @@ func (m *Mux) AcceptStream() (*Stream, error) {
 		for _, s := range m.streams {
 			if s.needAccept {
 				s.needAccept = false
+				// if the peer already closed the stream, finish removing it
+				s.cond.L.Lock()
+				peerClosed := s.err != nil
+				s.cond.L.Unlock()
+				if peerClosed {
+					delete(m.streams, s.id)
+					m.addClosingStream(s.id)
+				}
 				return s, nil
 			}
 		}
