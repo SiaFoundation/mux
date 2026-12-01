@@ -443,10 +443,10 @@ func (m *Mux) readLoop() {
 				m.mu.Unlock()
 				continue
 			}
-			if h.flags == flagLast && h.length == 0 {
-				// the peer can close a stream long after we closed it and
-				// stopped tracking it, e.g. when its readLoop is blocked until
-				// a timeout fires. The frame carries no data, so discard it.
+			if (h.flags == flagLast && h.length == 0) || h.flags == flagLast|flagError {
+				// The peer can close a stream long after we closed it and
+				// stopped tracking it. A flagError payload is only an error
+				// message, not stream data, so discard these late closes.
 				m.mu.Unlock()
 				continue
 			}
