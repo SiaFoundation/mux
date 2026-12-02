@@ -1,3 +1,18 @@
+## 1.5.5 (2026-12-02)
+
+### Fixes
+
+- Fix concurrent first Writes on a dialed Stream both setting flagFirst
+- Fix data race on the write deadline in Stream.Write
+
+#### Fix Stream.Close blocking when writeBuf is full
+
+Close appends the flagLast frame without waiting for buffer space, so it is sent after any frames already buffered for the Stream. Close no longer returns os.ErrDeadlineExceeded. If 2^16 flagLast frames are already waiting beyond the usual buffer size, because the peer has stopped reading, Close instead closes the Mux and returns the new ErrWriteBacklog.
+
+#### Keep the peer's error in Stream.Close if the peer closed the Stream first
+
+Close returns nil and sends no flagLast frame. Previously, an error sent by the peer was replaced with ErrClosedStream.
+
 ## 1.5.3 (2026-07-17)
 
 ### Fixes
