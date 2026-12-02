@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,6 +173,34 @@ func newPipeMux(tb testing.TB) (*Mux, *testPeer) {
 		},
 		conn: c2,
 	}
+}
+
+// sendFrames writes frames to m, waits for its readLoop to handle them, and
+// fails if m has closed.
+func (p *testPeer) sendFrames(tb testing.TB, m *Mux, frames ...[]byte) {
+	tb.Helper()
+	p.writeFrames(tb, frames...)
+	synctest.Wait()
+	m.mu.Lock()
+	err := m.err
+	m.mu.Unlock()
+	if err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// acceptStream opens stream id from the peer, accepts it on m, and reads its
+// first byte.
+func (p *testPeer) acceptStream(tb testing.TB, m *Mux, id uint32) *Stream {
+	tb.Helper()
+	p.writeFrames(tb, encodeFrame(id, flagFirst, 1))
+	s, err := m.AcceptStream()
+	if err != nil {
+		tb.Fatal(err)
+	} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+		tb.Fatal(err)
+	}
+	return s
 }
 
 // blockWriteLoop dials a stream and writes to it, then waits for the writeLoop
@@ -806,6 +833,66 @@ func TestWriteAfterStreamClose(t *testing.T) {
 	}
 }
 
+// TestCancelledDownload ensures that the host's frames for a 4MiB download the
+// renter cancelled partway through are discarded instead of closing the mux.
+func TestCancelledDownload(t *testing.T) {
+	renter, host := newTestingPair(t)
+
+	const sectorSize = 1 << 22
+	sector := frand.Bytes(sectorSize)
+	hostErrs := make(chan error, 100)
+	go func() {
+		for {
+			s, err := host.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer s.Close()
+				if _, err := s.Read(make([]byte, 1)); err != nil {
+					hostErrs <- err
+					return
+				}
+				_, err := s.Write(sector)
+				hostErrs <- err
+			}()
+		}
+	}()
+
+	download := func(n int) {
+		t.Helper()
+		s := renter.DialStream()
+		if _, err := s.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		} else if _, err := io.ReadFull(s, make([]byte, n)); err != nil {
+			t.Fatal(err)
+		} else if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-hostErrs; err != nil && !errors.Is(err, ErrPeerClosedStream) {
+			t.Fatal(err)
+		}
+	}
+
+	// cancel at various points, including before reading any data
+	for _, n := range []int{0, 1, 4096, sectorSize / 4, sectorSize / 2, sectorSize - 1} {
+		download(n)
+	}
+
+	// the mux should still work
+	s := renter.DialStream()
+	if _, err := s.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, sectorSize)
+	if _, err := io.ReadFull(s, buf); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(buf, sector) {
+		t.Fatal("data mismatch")
+	}
+	s.Close()
+}
+
 // TestDelayedFramesAfterClose ensures that frames for a closed stream are
 // discarded even if the peer's readLoop is blocked in consumeFrame for longer
 // than closingStreamCleanupInterval before it reads them.
@@ -853,7 +940,7 @@ func TestDelayedFramesAfterClose(t *testing.T) {
 
 		// unblock m2's readLoop long after s1 was closed; the frames queued
 		// for s1 should be discarded rather than closing m2
-		time.Sleep(3 * closingStreamCleanupInterval)
+		time.Sleep(3 * time.Minute)
 		readByte(s2Peer, 1)
 		if _, err := s2.Write([]byte{2}); err != nil {
 			t.Fatal(err)
@@ -862,80 +949,35 @@ func TestDelayedFramesAfterClose(t *testing.T) {
 	})
 }
 
-// TestFramesUntilPeerReadsClose ensures that a closed stream stays tracked for
-// as long as frames for it keep arriving. The peer keeps writing until its
-// readLoop reads our flagLast frame, which can take longer than
-// closingStreamCleanupInterval if its readLoop is blocked.
-func TestFramesUntilPeerReadsClose(t *testing.T) {
+// TestStaleFrames ensures that frames for closed streams are discarded however
+// late they arrive, while frames for streams that were never opened still
+// close the mux.
+func TestStaleFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// the peer never reads, so it never sees our flagLast frame
 		m, peer := newPipeMux(t)
 
-		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst, 1))
-		s, err := m.AcceptStream()
-		if err != nil {
-			t.Fatal(err)
-		} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
-			t.Fatal(err)
-		} else if err := s.Close(); err != nil {
+		// we close first; the peer never reads our flagLast and keeps writing
+		s := peer.acceptStream(t, m, idLowestStream+3)
+		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-
-		// the peer keeps writing for longer than the cleanup interval
 		for i := range 10 {
-			time.Sleep(closingStreamCleanupInterval / 2)
-			peer.writeFrames(t, encodeFrame(s.id, 0, byte(i)))
-			synctest.Wait() // let readLoop handle the frame
-			m.mu.Lock()
-			err := m.err
-			m.mu.Unlock()
-			if err != nil {
-				t.Fatalf("frame %v: %v", i, err)
-			}
+			time.Sleep(time.Hour)
+			peer.sendFrames(t, m, encodeFrame(s.id, 0, byte(i)))
 		}
+		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
 
-		// once the peer stops writing, the stream should expire. The first
-		// prune that can drop it runs up to twice the interval later.
-		time.Sleep(2*closingStreamCleanupInterval + time.Second)
+		// the peer closes first, then sends more frames
+		s2 := peer.acceptStream(t, m, idLowestStream+5)
+		peer.sendFrames(t, m, encodeFrame(s2.id, flagLast), encodeFrame(s2.id, 0, 'z'))
+
+		// a lower ID the peer never opened can still be opened later
+		peer.acceptStream(t, m, idLowestStream+1)
+
+		// frames for a stream far behind the window are an error
 		m.mu.Lock()
-		_, ok := m.closingStreams[s.id]
+		m.peerHighestID = idLowestStream + 1 + 4*maxStreams
 		m.mu.Unlock()
-		if ok {
-			t.Fatal("expected closed stream to expire after the peer stopped writing")
-		}
-	})
-}
-
-// TestPeerCloseAfterPrune ensures that the peer's flagLast frame for a stream
-// that we closed and stopped tracking is discarded, while a data frame for it
-// still closes the mux. The peer can close the stream long after we did if its
-// readLoop is blocked until a timeout fires.
-func TestPeerCloseAfterPrune(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m, peer := newPipeMux(t)
-
-		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst, 1))
-		s, err := m.AcceptStream()
-		if err != nil {
-			t.Fatal(err)
-		} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
-			t.Fatal(err)
-		} else if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-
-		// the peer closes the stream after we have stopped tracking it
-		time.Sleep(3 * closingStreamCleanupInterval)
-		peer.writeFrames(t, encodeFrame(s.id, flagLast))
-		synctest.Wait() // let readLoop handle the frame
-		m.mu.Lock()
-		err = m.err
-		m.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// a data frame for the stream is still an error
 		peer.writeFrames(t, encodeFrame(s.id, 0, 1))
 		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
 			t.Fatalf("expected ErrUnknownStream, got %v", err)
@@ -943,94 +985,52 @@ func TestPeerCloseAfterPrune(t *testing.T) {
 	})
 }
 
-// TestPruneClosedStreams checks that closing streams are pruned after
-// closingStreamCleanupInterval, not counting time that readLoop spends blocked
-// in consumeFrame.
-func TestPruneClosedStreams(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := &Mux{
-			closingStreams: make(map[uint32]closingStream),
-			readClock:      readClock{epoch: time.Now()},
-		}
-		pruneAndCheck := func(exp map[uint32]bool) {
-			t.Helper()
-			m.pruneClosedStreams()
-			for id, exp := range exp {
-				if _, ok := m.closingStreams[id]; ok != exp {
-					t.Errorf("stream %v: expected closing=%v, got %v", id, exp, ok)
-				}
-			}
-		}
-
-		id1, id2 := uint32(idLowestStream), uint32(idLowestStream+2)
-		m.addClosingStream(id1)
-		time.Sleep(closingStreamCleanupInterval / 2)
-		m.readClock.pause()
-		m.addClosingStream(id2) // closed while readLoop is blocked
-		time.Sleep(10 * closingStreamCleanupInterval)
-		pruneAndCheck(map[uint32]bool{id1: true, id2: true})
-
-		m.readClock.resume()
-		time.Sleep(closingStreamCleanupInterval / 2)
-		pruneAndCheck(map[uint32]bool{id1: true, id2: true}) // id1 is exactly at the interval
-		time.Sleep(time.Second)
-		pruneAndCheck(map[uint32]bool{id1: false, id2: true})
-		time.Sleep(closingStreamCleanupInterval / 2)
-		pruneAndCheck(map[uint32]bool{id2: false})
-	})
-}
-
-// TestReadClockConcurrent checks that readClock never runs backwards and never
-// exceeds real elapsed time while readLoop pauses and resumes it.
-func TestReadClockConcurrent(t *testing.T) {
-	c := readClock{epoch: time.Now()}
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			c.pause()
-			time.Sleep(10 * time.Microsecond)
-			c.resume()
-		}
-	})
-	defer wg.Wait()
-	defer close(done)
-
-	var last time.Duration
-	for range 100000 {
-		now := c.now()
-		if now < last {
-			t.Fatalf("clock ran backwards: %v after %v", now, last)
-		} else if now > time.Since(c.epoch) {
-			t.Fatalf("clock ran ahead of real time: %v", now)
-		}
-		last = now
-	}
-}
-
-// TestStreamLimitCountsClosingStreams checks that closing streams count toward
-// the stream limit, so that a peer cannot grow m.closingStreams without bound
-// by opening and closing streams.
-func TestStreamLimitCountsClosingStreams(t *testing.T) {
+// TestStaleFrameFlood ensures that too many frames for a closed stream close
+// the mux.
+func TestStaleFrameFlood(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
-
-		m.mu.Lock()
-		for i := range uint32(maxStreams) {
-			m.addClosingStream(idLowestStream + 1 + 2*i)
+		s := peer.acceptStream(t, m, idLowestStream+1)
+		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
+		for range maxClosedFrames - 1 {
+			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1))
 		}
-		m.mu.Unlock()
-
-		peer.writeFrames(t, encodeFrame(idLowestStream+1+2*maxStreams, flagFirst, 1))
-		if _, err := m.AcceptStream(); err == nil || !strings.Contains(err.Error(), "exceeded stream limit") {
-			t.Fatalf("expected stream limit error, got %v", err)
+		peer.writeFrames(t, encodeFrame(s.id, 0, 1))
+		if _, err := m.AcceptStream(); !errors.Is(err, ErrStreamFlood) {
+			t.Fatalf("expected ErrStreamFlood, got %v", err)
 		}
 	})
+}
+
+func TestUnknownStreamAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		peer.acceptStream(t, m, idLowestStream+1)
+		// a frame for a stream ahead of any the peer opened is an error
+		peer.writeFrames(t, encodeFrame(idLowestStream+7, 0, 1))
+		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
+			t.Fatalf("expected ErrUnknownStream, got %v", err)
+		}
+	})
+}
+
+func TestIDAfter(t *testing.T) {
+	const lo, hi = uint32(idLowestStream), uint32(idWrap - 1)
+	tests := []struct {
+		a, b uint32
+		exp  bool
+	}{
+		{lo, lo + 2, true},
+		{lo + 2, lo, false},
+		{lo, lo, false},
+		{hi - 1, lo + 1, true}, // b wrapped around
+		{lo + 1, hi - 1, false},
+	}
+	for _, tt := range tests {
+		if got := idAfter(tt.a, tt.b); got != tt.exp {
+			t.Errorf("idAfter(%v, %v) = %v, expected %v", tt.a, tt.b, got, tt.exp)
+		}
+	}
 }
 
 // TestConcurrentFirstWrites ensures that when two Writes on a newly-dialed
@@ -1684,52 +1684,14 @@ func TestCloseWithFullBuffer(t *testing.T) {
 
 // TestFramesAfterPeerClose ensures that frames the peer sends after its
 // flagLast frame are discarded, whether the peer closed the stream first or we
-// did. Peers running older versions of this package can send such frames when
-// Write races Close.
+// did.
 func TestFramesAfterPeerClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
 
-		send := func(frames ...[]byte) {
-			t.Helper()
-			peer.writeFrames(t, frames...)
-			synctest.Wait() // let readLoop handle the frames
-			m.mu.Lock()
-			err := m.err
-			m.mu.Unlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		accept := func(id uint32) *Stream {
-			t.Helper()
-			send(encodeFrame(id, flagFirst, 1))
-			s, err := m.AcceptStream()
-			if err != nil {
-				t.Fatal(err)
-			} else if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
-				t.Fatal(err)
-			}
-			return s
-		}
-		// checkDiscarded checks that the stream is closing and has had
-		// expFrames frames discarded
-		checkDiscarded := func(id uint32, expFrames uint16) {
-			t.Helper()
-			m.mu.Lock()
-			cs, ok := m.closingStreams[id]
-			m.mu.Unlock()
-			if !ok {
-				t.Fatalf("stream %v: expected closing stream", id)
-			} else if cs.frameCount != expFrames {
-				t.Fatalf("stream %v: expected %v discarded frames, got %v", id, expFrames, cs.frameCount)
-			}
-		}
-
 		// the peer closes first
-		peerFirst := accept(idLowestStream + 1)
-		send(encodeFrame(peerFirst.id, flagLast), encodeFrame(peerFirst.id, 0, 'z'))
-		checkDiscarded(peerFirst.id, 1)
+		peerFirst := peer.acceptStream(t, m, idLowestStream+1)
+		peer.sendFrames(t, m, encodeFrame(peerFirst.id, flagLast), encodeFrame(peerFirst.id, 0, 'z'))
 		if _, err := peerFirst.Read(make([]byte, 1)); err != io.EOF {
 			t.Fatalf("expected EOF, got %v", err)
 		} else if err := peerFirst.Close(); err != nil {
@@ -1737,24 +1699,11 @@ func TestFramesAfterPeerClose(t *testing.T) {
 		}
 
 		// we close first; the writeLoop then blocks on the unread pipe
-		weFirst := accept(idLowestStream + 3)
+		weFirst := peer.acceptStream(t, m, idLowestStream+3)
 		if err := weFirst.Close(); err != nil {
 			t.Fatal(err)
 		}
-		// peers running older versions of this package can set flagFirst on
-		// more than one frame; a late one must not reopen the stream
-		send(encodeFrame(weFirst.id, flagFirst, 'w'), encodeFrame(weFirst.id, flagLast), encodeFrame(weFirst.id, 0, 'x'))
-		checkDiscarded(weFirst.id, 3)
-
-		// every closing stream should expire. The first prune that can drop
-		// them runs at twice the interval.
-		time.Sleep(2*closingStreamCleanupInterval + time.Second)
-		m.mu.Lock()
-		n := len(m.closingStreams)
-		m.mu.Unlock()
-		if n != 0 {
-			t.Fatalf("expected no closing streams after cleanup interval, got %v", n)
-		}
+		peer.sendFrames(t, m, encodeFrame(weFirst.id, flagLast), encodeFrame(weFirst.id, 0, 'x'))
 	})
 }
 
