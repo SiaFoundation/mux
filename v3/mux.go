@@ -45,9 +45,18 @@ const (
 	// stream beyond it.
 	maxStreams = 1 << 20
 
+	// idWindow is the number of IDs that a side allocates for maxStreams
+	// streams, since IDs advance by 2.
+	idWindow = 2 * maxStreams
+
 	// idWrap is the stream ID at which DialStream wraps back to
 	// idLowestStream.
 	idWrap = math.MaxUint32 >> 2
+
+	// recentPeerStreams is the number of streams the peer opened most recently
+	// whose IDs are remembered, so that a duplicate first frame for one of
+	// them cannot reopen it after it closes.
+	recentPeerStreams = 1024
 
 	// maxQueuedCloseFrames is the number of flagLast frames that Close may
 	// buffer beyond the size that bufferFrame fills a buffer to. Close closes
@@ -70,14 +79,25 @@ type Mux struct {
 	cond          sync.Cond
 	streams       map[uint32]*Stream
 	nextID        uint32
-	peerHighestID uint32            // highest ID of a stream the peer opened; 0 if none
-	staleFrames   map[uint32]uint16 // frames received per closed stream
-	staleSweepAt  int               // len(staleFrames) at which to sweep it
+	peerHighestID uint32                    // highest ID of a stream the peer opened; 0 if none
+	recentPeerIDs [recentPeerStreams]uint32 // IDs of streams the peer opened, indexed by ID/2
+	staleStreams  map[uint32]staleStream
+	staleSweepAt  int // len(staleStreams) at which to sweep it
 	remKeepalives int
 	err           error // sticky and fatal
 	writeBuf      []byte
 	covertBuf     []byte
 	bufferCond    sync.Cond // separate cond for waking a single bufferFrame
+}
+
+// A staleStream tracks a closed stream that frames have arrived for, or that
+// closed after being open for over half the window.
+type staleStream struct {
+	frames uint16
+	// headAtClose is headID(id) when the stream closed, if it was open for
+	// over half the window; frames for the stream stay stale until
+	// headAtClose leaves the window. Otherwise, it is 0.
+	headAtClose uint32
 }
 
 // idDist returns how many IDs b is ahead of a, allowing for wraparound.
@@ -92,32 +112,70 @@ func idAfter(a, b uint32) bool {
 	return d > 0 && d < int64(idWrap-idLowestStream)/2
 }
 
+// headID returns the newest ID allocated by the side that allocated id: the
+// last ID we dialed, or the highest ID the peer opened (0 if none). The caller
+// must hold m.mu.
+func (m *Mux) headID(id uint32) uint32 {
+	if id&1 == m.nextID&1 {
+		return m.nextID - 2
+	}
+	return m.peerHighestID
+}
+
+// inWindow reports whether id is among the last idWindow IDs allocated by a
+// side whose newest ID is head.
+func inWindow(id, head uint32) bool {
+	return head != 0 && idDist(id, head) < idWindow
+}
+
 // isStale reports whether a frame for id, which is not an open stream, belongs
 // to a recently closed stream. Only the last maxStreams streams of each side
-// count, which bounds m.staleFrames. The caller must hold m.mu.
+// count, as well as streams that closed after being open for over half the
+// window, until enough streams have been opened after they closed. This
+// bounds m.staleStreams. The caller must hold m.mu.
 func (m *Mux) isStale(id uint32) bool {
-	const window = 2 * maxStreams // IDs advance by 2
-	if id&1 == m.nextID&1 {
-		d := idDist(id, m.nextID) // one of ours; nextID is not yet allocated
-		return d > 0 && d <= window
+	head := m.headID(id)
+	if ss := m.staleStreams[id]; ss.headAtClose != 0 && inWindow(ss.headAtClose, head) {
+		return true
 	}
-	return m.peerHighestID != 0 && idDist(id, m.peerHighestID) < window
+	return inWindow(id, head)
+}
+
+// deleteStream removes a closed stream from m.streams. If the stream was open
+// for over half the window, its ID would leave the window soon after it
+// closed, while the peer may still send frames for it, so it is tracked in
+// m.staleStreams. The caller must hold m.mu.
+func (m *Mux) deleteStream(id uint32) {
+	delete(m.streams, id)
+	if head := m.headID(id); idDist(id, head) >= idWindow/2 {
+		m.staleStreams[id] = staleStream{headAtClose: head}
+		m.sweepStaleStreams()
+	}
 }
 
 // countStaleFrame counts a frame for the closed stream id and reports whether
 // the peer has sent too many. The caller must hold m.mu.
 func (m *Mux) countStaleFrame(id uint32) bool {
-	m.staleFrames[id]++
-	n := m.staleFrames[id]
-	if len(m.staleFrames) >= m.staleSweepAt {
-		for id := range m.staleFrames {
-			if !m.isStale(id) {
-				delete(m.staleFrames, id)
-			}
-		}
-		m.staleSweepAt = 2*len(m.staleFrames) + 1024
+	ss := m.staleStreams[id]
+	ss.frames++
+	m.staleStreams[id] = ss
+	m.sweepStaleStreams()
+	return ss.frames >= maxClosedFrames
+}
+
+// sweepStaleStreams deletes the streams in m.staleStreams that are no longer
+// stale, once it has grown enough since the last sweep. The caller must hold
+// m.mu.
+func (m *Mux) sweepStaleStreams() {
+	if len(m.staleStreams) < m.staleSweepAt {
+		return
 	}
-	return n >= maxClosedFrames
+	for id := range m.staleStreams {
+		if !m.isStale(id) {
+			delete(m.staleStreams, id)
+		}
+	}
+	m.staleSweepAt = 2*len(m.staleStreams) + 1024
 }
 
 // setErr sets the Mux error and wakes up all Mux-related goroutines. If m.err
@@ -365,7 +423,17 @@ func (m *Mux) readLoop() {
 		m.remKeepalives = maxKeepalives
 		stream := m.streams[h.id]
 		if stream == nil {
-			if h.flags&flagFirst == 0 && m.isStale(h.id) {
+			// a first frame is stale only if the peer opened the stream
+			// recently, since the peer can open IDs out of order
+			//
+			// NOTE: peers running older versions of this package can set
+			// flagFirst on more than one frame when Writes race, and such a
+			// frame must not reopen the stream.
+			stale := m.isStale(h.id)
+			if h.flags&flagFirst != 0 {
+				stale = stale && m.recentPeerIDs[h.id/2%recentPeerStreams] == h.id
+			}
+			if stale {
 				// a frame for a stream that has already been closed, e.g. one
 				// the peer sent before reading our flagLast frame. Discard it,
 				// unless the peer is flooding us.
@@ -403,10 +471,11 @@ func (m *Mux) readLoop() {
 				established: true,
 			}
 			m.streams[h.id] = stream
-			delete(m.staleFrames, h.id) // the ID may be reused after wraparound
+			delete(m.staleStreams, h.id) // the ID may be reused after wraparound
 			if m.peerHighestID == 0 || idAfter(m.peerHighestID, h.id) {
 				m.peerHighestID = h.id
 			}
+			m.recentPeerIDs[h.id/2%recentPeerStreams] = h.id
 			m.cond.Broadcast() // wake (*Mux).AcceptStream
 		}
 		if h.flags&flagLast != 0 {
@@ -434,7 +503,7 @@ func (m *Mux) peerClosedStream(s *Stream, h frameHeader, payload []byte) {
 	// a stream that has not been accepted yet stays in m.streams so that
 	// AcceptStream can return it; AcceptStream deletes it
 	if !s.needAccept {
-		delete(m.streams, s.id)
+		m.deleteStream(s.id)
 	}
 	m.bufferCond.Broadcast() // wake Write so it can observe s.err
 }
@@ -464,7 +533,7 @@ func (m *Mux) AcceptStream() (*Stream, error) {
 				peerClosed := s.err != nil
 				s.cond.L.Unlock()
 				if peerClosed {
-					delete(m.streams, s.id)
+					m.deleteStream(s.id)
 				}
 				return s, nil
 			}
@@ -489,7 +558,7 @@ func (m *Mux) DialStream() *Stream {
 		err:         m.err, // stream is unusable if m.err is set
 	}
 	m.streams[s.id] = s
-	delete(m.staleFrames, s.id) // the ID may be reused after wraparound
+	delete(m.staleStreams, s.id) // the ID may be reused after wraparound
 	m.nextID += 2
 	// wraparound when nextID grows too large
 	if m.nextID >= idWrap {
@@ -544,14 +613,15 @@ func (m *Mux) DialStreamContext(ctx context.Context) *Stream {
 }
 
 // newMux initializes a Mux and spawns its readLoop and writeLoop goroutines.
-func newMux(conn net.Conn, cipher *seqCipher, settings connSettings) *Mux {
+// The Mux dials streams starting from firstID.
+func newMux(conn net.Conn, cipher *seqCipher, settings connSettings, firstID uint32) *Mux {
 	m := &Mux{
 		conn:          conn,
 		cipher:        cipher,
 		settings:      settings,
 		streams:       make(map[uint32]*Stream),
-		staleFrames:   make(map[uint32]uint16),
-		nextID:        idLowestStream,
+		staleStreams:  make(map[uint32]staleStream),
+		nextID:        firstID,
 		remKeepalives: maxKeepalives,
 		writeBuf:      make([]byte, 0, settings.maxFrameSize()*10),
 		covertBuf:     make([]byte, 0, settings.maxPayloadSize()*2),
@@ -570,7 +640,7 @@ func Dial(conn net.Conn, theirKey ed25519.PublicKey) (*Mux, error) {
 	if err != nil {
 		return nil, fmt.Errorf("handshake failed: %w", err)
 	}
-	return newMux(conn, cipher, settings), nil
+	return newMux(conn, cipher, settings, idLowestStream), nil
 }
 
 // Accept reciprocates a mux protocol handshake on the provided conn.
@@ -579,9 +649,8 @@ func Accept(conn net.Conn, ourKey ed25519.PrivateKey) (*Mux, error) {
 	if err != nil {
 		return nil, fmt.Errorf("handshake failed: %w", err)
 	}
-	m := newMux(conn, cipher, settings)
-	m.nextID++ // avoid collisions with Dialing peer
-	return m, nil
+	// avoid collisions with Dialing peer
+	return newMux(conn, cipher, settings, idLowestStream+1), nil
 }
 
 var anonPrivkey = ed25519.NewKeyFromSeed(make([]byte, 32))
@@ -745,7 +814,7 @@ func (s *Stream) Close() error {
 	if s.m.streams[s.id] != s {
 		return nil
 	}
-	delete(s.m.streams, s.id)
+	s.m.deleteStream(s.id)
 
 	s.cond.L.Lock()
 	s.err = ErrClosedStream

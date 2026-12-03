@@ -159,7 +159,7 @@ type testPeer struct {
 func newPipeMux(tb testing.TB) (*Mux, *testPeer) {
 	c1, c2 := net.Pipe()
 	aead, _ := chacha20poly1305.New(make([]byte, 32))
-	m := newMux(c1, &seqCipher{aead: aead}, defaultConnSettings)
+	m := newMux(c1, &seqCipher{aead: aead}, defaultConnSettings, idLowestStream)
 	tb.Cleanup(func() {
 		m.Close()
 		c2.Close()
@@ -1002,6 +1002,64 @@ func TestStaleFrameFlood(t *testing.T) {
 	})
 }
 
+// TestLongLivedStreamClose ensures that frames for a stream that was open for
+// longer than the window are still discarded after it closes, until enough
+// streams have been opened after it closed.
+func TestLongLivedStreamClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		theirs := peer.acceptStream(t, m, idLowestStream+1)
+		ours := blockWriteLoop(t, m)
+
+		// simulate each side opening maxStreams streams while both stay open
+		m.mu.Lock()
+		m.peerHighestID += idWindow
+		m.nextID += idWindow
+		m.mu.Unlock()
+		for _, s := range []*Stream{theirs, ours} {
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1), encodeFrame(s.id, flagLast))
+		}
+
+		// once the peer has opened maxStreams streams after ours closed, frames
+		// for it are an error
+		m.mu.Lock()
+		m.peerHighestID += idWindow
+		m.mu.Unlock()
+		peer.writeFrames(t, encodeFrame(theirs.id, 0, 1))
+		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
+			t.Fatalf("expected ErrUnknownStream, got %v", err)
+		}
+	})
+}
+
+// TestFirstFrameAfterClose ensures that a duplicate first frame for a stream
+// that we closed does not reopen it. Peers running older versions of this
+// package can set flagFirst on more than one frame when Writes race.
+func TestFirstFrameAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		s := peer.acceptStream(t, m, idLowestStream+3)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		peer.sendFrames(t, m, encodeFrame(s.id, flagFirst, 'w'), encodeFrame(s.id, flagLast))
+		m.mu.Lock()
+		n, ss := len(m.streams), m.staleStreams[s.id]
+		m.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("expected no open streams, got %v", n)
+		} else if ss.frames != 2 {
+			t.Fatalf("expected 2 discarded frames, got %v", ss.frames)
+		}
+
+		// a lower ID that the peer has not opened yet can still be opened
+		peer.acceptStream(t, m, idLowestStream+1)
+	})
+}
+
 func TestUnknownStreamAhead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
@@ -1238,7 +1296,7 @@ func TestKeepaliveTimeout(t *testing.T) {
 
 		key := make([]byte, 32)
 		aead, _ := chacha20poly1305.New(key)
-		m := newMux(c1, &seqCipher{aead: aead}, settings)
+		m := newMux(c1, &seqCipher{aead: aead}, settings, idLowestStream)
 		defer m.Close()
 
 		_, err := m.AcceptStream()
@@ -1257,9 +1315,8 @@ func TestKeepaliveTimeout(t *testing.T) {
 		cipher2 := &seqCipher{aead: aead2}
 		cipher2.ourNonce[len(cipher2.ourNonce)-1] ^= 0x80
 
-		m1 := newMux(c1, cipher1, settings)
-		m2 := newMux(c2, cipher2, settings)
-		m2.nextID++
+		m1 := newMux(c1, cipher1, settings, idLowestStream)
+		m2 := newMux(c2, cipher2, settings, idLowestStream+1)
 		defer m1.Close()
 		defer m2.Close()
 
