@@ -203,6 +203,14 @@ func (p *testPeer) acceptStream(tb testing.TB, m *Mux, id uint32) *Stream {
 	return s
 }
 
+// expectMuxErr waits for m to close and fails unless its error is target.
+func expectMuxErr(tb testing.TB, m *Mux, target error) {
+	tb.Helper()
+	if _, err := m.AcceptStream(); !errors.Is(err, target) {
+		tb.Fatalf("expected %v, got %v", target, err)
+	}
+}
+
 // blockWriteLoop dials a stream and writes to it, then waits for the writeLoop
 // to block on the unread pipe, so that subsequent frames stay buffered.
 func blockWriteLoop(tb testing.TB, m *Mux) *Stream {
@@ -841,23 +849,14 @@ func TestCancelledDownload(t *testing.T) {
 	const sectorSize = 1 << 22
 	sector := frand.Bytes(sectorSize)
 	hostErrs := make(chan error, 100)
-	go func() {
-		for {
-			s, err := host.AcceptStream()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer s.Close()
-				if _, err := s.Read(make([]byte, 1)); err != nil {
-					hostErrs <- err
-					return
-				}
-				_, err := s.Write(sector)
-				hostErrs <- err
-			}()
+	handleStreams(host, func(s *Stream) error {
+		_, err := s.Read(make([]byte, 1))
+		if err == nil {
+			_, err = s.Write(sector)
 		}
-	}()
+		hostErrs <- err
+		return nil
+	})
 
 	download := func(n int) {
 		t.Helper()
@@ -894,8 +893,8 @@ func TestCancelledDownload(t *testing.T) {
 }
 
 // TestDelayedFramesAfterClose ensures that frames for a closed stream are
-// discarded even if the peer's readLoop is blocked in consumeFrame for longer
-// than closingStreamCleanupInterval before it reads them.
+// discarded even if the peer's readLoop is blocked in consumeFrame for minutes
+// before it reads them.
 func TestDelayedFramesAfterClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m1, m2 := newPipePair(t)
@@ -985,9 +984,7 @@ func TestStaleFrames(t *testing.T) {
 		m.peerHighestID = idLowestStream + 1 + 4*maxStreams
 		m.mu.Unlock()
 		peer.writeFrames(t, encodeFrame(s.id, 0, 1))
-		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
-			t.Fatalf("expected ErrUnknownStream, got %v", err)
-		}
+		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
 
@@ -1105,9 +1102,7 @@ func TestLongLivedStreamClose(t *testing.T) {
 		m.peerHighestID += idWindow
 		m.mu.Unlock()
 		peer.writeFrames(t, encodeFrame(theirs.id, 0, 1))
-		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
-			t.Fatalf("expected ErrUnknownStream, got %v", err)
-		}
+		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
 
@@ -1144,9 +1139,7 @@ func TestFirstFrameBehindWindow(t *testing.T) {
 		m, peer := newPipeMux(t)
 		peer.acceptStream(t, m, idLowestStream+1+2*idWindow)
 		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst|flagLast))
-		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
-			t.Fatalf("expected ErrUnknownStream, got %v", err)
-		}
+		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
 
@@ -1156,9 +1149,7 @@ func TestUnknownStreamAhead(t *testing.T) {
 		peer.acceptStream(t, m, idLowestStream+1)
 		// a frame for a stream ahead of any the peer opened is an error
 		peer.writeFrames(t, encodeFrame(idLowestStream+7, 0, 1))
-		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
-			t.Fatalf("expected ErrUnknownStream, got %v", err)
-		}
+		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
 

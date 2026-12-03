@@ -97,24 +97,31 @@ type Mux struct {
 // A staleStream tracks a closed stream that frames have arrived for, or that
 // closed after being open for over half the window.
 type staleStream struct {
-	frames uint16
 	// headAtClose is headID(id) when the stream closed, if it was open for
 	// over half the window; frames for the stream stay stale until
 	// headAtClose leaves the window. Otherwise, it is 0.
 	headAtClose uint32
+	frames      uint16
 	recent      bool // whether the stream was recent when first tracked
 }
 
+// idSpace is the number of distinct stream IDs before wraparound.
+const idSpace = int64(idWrap - idLowestStream)
+
 // idDist returns how many IDs b is ahead of a, allowing for wraparound.
 func idDist(a, b uint32) int64 {
-	const n = int64(idWrap - idLowestStream)
-	return ((int64(b)-int64(a))%n + n) % n
+	return ((int64(b)-int64(a))%idSpace + idSpace) % idSpace
 }
 
 // idAfter reports whether stream ID b was allocated after a by the same side.
 func idAfter(a, b uint32) bool {
 	d := idDist(a, b)
-	return d > 0 && d < int64(idWrap-idLowestStream)/2
+	return d > 0 && d < idSpace/2
+}
+
+// recentPeerSlot returns the index of id in m.recentPeerIDs.
+func recentPeerSlot(id uint32) uint32 {
+	return id / 2 % recentPeerStreams
 }
 
 // headID returns the newest ID allocated by the side that allocated id: the
@@ -187,6 +194,9 @@ func (m *Mux) sweepStaleStreams() {
 		if !m.isStale(id) || (ss.recent && !m.isRecent(id)) {
 			delete(m.staleStreams, id)
 		}
+	}
+	if len(m.staleStreams) == 0 {
+		m.staleStreams = make(map[uint32]staleStream) // free memory
 	}
 	m.staleSweepAt = 2*len(m.staleStreams) + 1024
 }
@@ -441,11 +451,7 @@ func (m *Mux) readLoop() {
 			// NOTE: peers running older versions of this package can set
 			// flagFirst on more than one frame when Writes race, and such a
 			// frame must not reopen the stream.
-			stale := m.isStale(h.id)
-			if h.flags&flagFirst != 0 {
-				stale = stale && m.recentPeerIDs[h.id/2%recentPeerStreams] == h.id
-			}
-			if stale {
+			if (h.flags&flagFirst == 0 || m.recentPeerIDs[recentPeerSlot(h.id)] == h.id) && m.isStale(h.id) {
 				// a frame for a stream that has already been closed, e.g. one
 				// the peer sent before reading our flagLast frame. Discard it,
 				// unless the peer is flooding us.
@@ -488,7 +494,7 @@ func (m *Mux) readLoop() {
 			if m.peerHighestID == 0 || idAfter(m.peerHighestID, h.id) {
 				m.peerHighestID = h.id
 			}
-			m.recentPeerIDs[h.id/2%recentPeerStreams] = h.id
+			m.recentPeerIDs[recentPeerSlot(h.id)] = h.id
 			m.cond.Broadcast() // wake (*Mux).AcceptStream
 		}
 		m.remKeepalives = maxKeepalives // not for stale frames
