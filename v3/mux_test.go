@@ -966,6 +966,12 @@ func TestStaleFrames(t *testing.T) {
 			peer.sendFrames(t, m, encodeFrame(s.id, 0, byte(i)))
 		}
 		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
+		m.mu.Lock()
+		n := len(m.staleStreams)
+		m.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("expected no stale streams, got %v", n)
+		}
 
 		// the peer closes first, then sends more frames
 		s2 := peer.acceptStream(t, m, idLowestStream+5)
@@ -1020,7 +1026,8 @@ func TestLongLivedStreamClose(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1), encodeFrame(s.id, flagLast))
+			// older peers can send frames after their flagLast frame
+			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1), encodeFrame(s.id, flagLast), encodeFrame(s.id, 0, 1))
 		}
 
 		// once the peer has opened maxStreams streams after ours closed, frames
@@ -1045,18 +1052,32 @@ func TestFirstFrameAfterClose(t *testing.T) {
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		peer.sendFrames(t, m, encodeFrame(s.id, flagFirst, 'w'), encodeFrame(s.id, flagLast))
+		peer.sendFrames(t, m, encodeFrame(s.id, flagFirst, 'w'))
 		m.mu.Lock()
 		n, ss := len(m.streams), m.staleStreams[s.id]
 		m.mu.Unlock()
 		if n != 0 {
 			t.Fatalf("expected no open streams, got %v", n)
-		} else if ss.frames != 2 {
-			t.Fatalf("expected 2 discarded frames, got %v", ss.frames)
+		} else if ss.frames != 1 {
+			t.Fatalf("expected 1 discarded frame, got %v", ss.frames)
 		}
+		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
 
 		// a lower ID that the peer has not opened yet can still be opened
 		peer.acceptStream(t, m, idLowestStream+1)
+	})
+}
+
+// TestFirstFrameBehindWindow ensures that the peer cannot open a stream behind
+// the window.
+func TestFirstFrameBehindWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		peer.acceptStream(t, m, idLowestStream+1+2*idWindow)
+		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst|flagLast))
+		if _, err := m.AcceptStream(); !errors.Is(err, ErrUnknownStream) {
+			t.Fatalf("expected ErrUnknownStream, got %v", err)
+		}
 	})
 }
 

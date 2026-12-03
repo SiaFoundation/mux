@@ -154,12 +154,18 @@ func (m *Mux) deleteStream(id uint32) {
 }
 
 // countStaleFrame counts a frame for the closed stream id and reports whether
-// the peer has sent too many. The caller must hold m.mu.
-func (m *Mux) countStaleFrame(id uint32) bool {
+// the peer has sent too many. The peer's flagLast frame stops tracking the
+// stream, unless it was open for over half the window. The caller must hold
+// m.mu.
+func (m *Mux) countStaleFrame(id uint32, last bool) bool {
 	ss := m.staleStreams[id]
 	ss.frames++
-	m.staleStreams[id] = ss
-	m.sweepStaleStreams()
+	if last && ss.headAtClose == 0 {
+		delete(m.staleStreams, id)
+	} else {
+		m.staleStreams[id] = ss
+		m.sweepStaleStreams()
+	}
 	return ss.frames >= maxClosedFrames
 }
 
@@ -437,7 +443,7 @@ func (m *Mux) readLoop() {
 				// a frame for a stream that has already been closed, e.g. one
 				// the peer sent before reading our flagLast frame. Discard it,
 				// unless the peer is flooding us.
-				if m.countStaleFrame(h.id) {
+				if m.countStaleFrame(h.id, h.flags&flagLast != 0) {
 					m.setErrLocked(ErrStreamFlood)
 					m.mu.Unlock()
 					return
@@ -445,8 +451,9 @@ func (m *Mux) readLoop() {
 				m.mu.Unlock()
 				continue
 			}
-			if h.flags&flagFirst == 0 {
-				// received a frame for a stream that we don't know at all
+			// received a frame for a stream that we don't know at all, or a
+			// new stream behind the window
+			if head := m.headID(h.id); h.flags&flagFirst == 0 || (head != 0 && !inWindow(h.id, head) && !idAfter(head, h.id)) {
 				m.setErrLocked(fmt.Errorf("%w (%v) (covert=%v, length=%v, flags=%v)", ErrUnknownStream, h.id, covert, h.length, h.flags))
 				m.mu.Unlock()
 				return
