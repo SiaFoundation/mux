@@ -58,6 +58,10 @@ const (
 	// them cannot reopen it after it closes.
 	recentPeerStreams = 1024
 
+	// recentStreams is the number of streams a side opened most recently that
+	// count as recent.
+	recentStreams = 1024
+
 	// maxQueuedCloseFrames is the number of flagLast frames that Close may
 	// buffer beyond the size that bufferFrame fills a buffer to. Close closes
 	// the mux with ErrWriteBacklog rather than exceed it.
@@ -98,6 +102,7 @@ type staleStream struct {
 	// over half the window; frames for the stream stay stale until
 	// headAtClose leaves the window. Otherwise, it is 0.
 	headAtClose uint32
+	recent      bool // whether the stream was recent when first tracked
 }
 
 // idDist returns how many IDs b is ahead of a, allowing for wraparound.
@@ -153,31 +158,33 @@ func (m *Mux) deleteStream(id uint32) {
 	}
 }
 
+// isRecent reports whether id is recent. The caller must hold m.mu.
+func (m *Mux) isRecent(id uint32) bool {
+	return idDist(id, m.headID(id)) < 2*recentStreams
+}
+
 // countStaleFrame counts a frame for the closed stream id and reports whether
-// the peer has sent too many. The peer's flagLast frame stops tracking the
-// stream, unless it was open for over half the window. The caller must hold
-// m.mu.
-func (m *Mux) countStaleFrame(id uint32, last bool) bool {
-	ss := m.staleStreams[id]
-	ss.frames++
-	if last && ss.headAtClose == 0 {
-		delete(m.staleStreams, id)
-	} else {
-		m.staleStreams[id] = ss
-		m.sweepStaleStreams()
+// the peer has sent too many. The caller must hold m.mu.
+func (m *Mux) countStaleFrame(id uint32) bool {
+	ss, ok := m.staleStreams[id]
+	if !ok {
+		ss.recent = m.isRecent(id)
 	}
+	ss.frames++
+	m.staleStreams[id] = ss
+	m.sweepStaleStreams()
 	return ss.frames >= maxClosedFrames
 }
 
 // sweepStaleStreams deletes the streams in m.staleStreams that are no longer
-// stale, once it has grown enough since the last sweep. The caller must hold
-// m.mu.
+// stale, or that were recent and no longer are, once it has grown enough since
+// the last sweep. The caller must hold m.mu.
 func (m *Mux) sweepStaleStreams() {
 	if len(m.staleStreams) < m.staleSweepAt {
 		return
 	}
-	for id := range m.staleStreams {
-		if !m.isStale(id) {
+	for id, ss := range m.staleStreams {
+		if !m.isStale(id) || (ss.recent && !m.isRecent(id)) {
 			delete(m.staleStreams, id)
 		}
 	}
@@ -426,7 +433,6 @@ func (m *Mux) readLoop() {
 		// NOTE: this must happen under m.mu so that it agrees with Close about
 		// whether we have closed the stream
 		m.mu.Lock()
-		m.remKeepalives = maxKeepalives
 		stream := m.streams[h.id]
 		if stream == nil {
 			// a first frame is stale only if the peer opened the stream
@@ -443,7 +449,7 @@ func (m *Mux) readLoop() {
 				// a frame for a stream that has already been closed, e.g. one
 				// the peer sent before reading our flagLast frame. Discard it,
 				// unless the peer is flooding us.
-				if m.countStaleFrame(h.id, h.flags&flagLast != 0) {
+				if m.countStaleFrame(h.id) {
 					m.setErrLocked(ErrStreamFlood)
 					m.mu.Unlock()
 					return
@@ -485,6 +491,7 @@ func (m *Mux) readLoop() {
 			m.recentPeerIDs[h.id/2%recentPeerStreams] = h.id
 			m.cond.Broadcast() // wake (*Mux).AcceptStream
 		}
+		m.remKeepalives = maxKeepalives // not for stale frames
 		if h.flags&flagLast != 0 {
 			m.peerClosedStream(stream, h, payload)
 			m.mu.Unlock()
