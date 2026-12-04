@@ -189,6 +189,21 @@ func (p *testPeer) sendFrames(tb testing.TB, m *Mux, frames ...[]byte) {
 	}
 }
 
+// sendManyFrames is like sendFrames, but sends the n frames returned by frame,
+// which must all have the same size, a packet at a time.
+func (p *testPeer) sendManyFrames(tb testing.TB, m *Mux, n int, frame func(i int) []byte) {
+	tb.Helper()
+	perPacket := defaultConnSettings.maxFrameSize() / len(frame(0))
+	for sent := 0; sent < n; {
+		frames := make([][]byte, min(perPacket, n-sent))
+		for i := range frames {
+			frames[i] = frame(sent + i)
+		}
+		p.sendFrames(tb, m, frames...)
+		sent += len(frames)
+	}
+}
+
 // acceptStream opens stream id from the peer, accepts it on m, and reads its
 // first byte.
 func (p *testPeer) acceptStream(tb testing.TB, m *Mux, id uint32) *Stream {
@@ -825,11 +840,13 @@ func TestWriteAfterStreamClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := range maxClosedFrames + 1 {
+	// let the handler close the stream; we don't read its echo, so m1's
+	// readLoop stays blocked and m1 never sees the flagLast frame
+	time.Sleep(100 * time.Millisecond)
+	for i := range maxStaleFrames + 1 {
 		if _, err := fmt.Fprintf(s, "foo bar {%d}!", i); err != nil {
-			t.Fatal(err)
+			break // m2 closed the mux
 		}
-		time.Sleep(1 * time.Millisecond)
 	}
 
 	// a large write on a new client stream should fail. A smaller write might
@@ -838,6 +855,12 @@ func TestWriteAfterStreamClose(t *testing.T) {
 	s2 := m1.DialStream()
 	if _, err := s2.Write(frand.Bytes(1 << 20)); err == nil {
 		t.Fatal("didn't fail")
+	}
+	m2.mu.Lock()
+	err := m2.err
+	m2.mu.Unlock()
+	if !errors.Is(err, ErrStreamFlood) {
+		t.Fatalf("expected m2 to close with ErrStreamFlood, got %v", err)
 	}
 }
 
@@ -966,10 +989,10 @@ func TestStaleFrames(t *testing.T) {
 		}
 		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
 		m.mu.Lock()
-		ss := m.staleStreams[s.id]
+		credit := m.staleCredit
 		m.mu.Unlock()
-		if ss.frames != 11 {
-			t.Fatalf("expected 11 discarded frames, got %v", ss.frames)
+		if credit != maxStaleFrames-11 {
+			t.Fatalf("expected 11 discarded frames, got %v", maxStaleFrames-credit)
 		}
 
 		// the peer closes first, then sends more frames
@@ -979,32 +1002,74 @@ func TestStaleFrames(t *testing.T) {
 		// a lower ID the peer never opened can still be opened later
 		peer.acceptStream(t, m, idLowestStream+1)
 
-		// frames for a stream far behind the window are an error
+		// frames for a closed stream stay stale however many streams the peer
+		// opens after it
 		m.mu.Lock()
 		m.peerHighestID = idLowestStream + 1 + 4*maxStreams
 		m.mu.Unlock()
-		peer.writeFrames(t, encodeFrame(s.id, 0, 1))
-		expectMuxErr(t, m, ErrUnknownStream)
+		peer.sendFrames(t, m, encodeFrame(s.id, 0, 1))
 	})
 }
 
-// TestStaleFrameFlood ensures that too many frames for a closed stream close
-// the mux.
+// TestStaleFrameFlood ensures that the peer may send up to maxStaleFrames
+// frames for closed streams, spread across any number of streams, plus
+// maxClosedFrames for each stream we close meanwhile, before the mux closes.
+// Frames for open streams don't earn credit.
 func TestStaleFrameFlood(t *testing.T) {
 	for _, flags := range []uint16{0, flagLast} {
 		synctest.Test(t, func(t *testing.T) {
 			m, peer := newPipeMux(t)
-			s := peer.acceptStream(t, m, idLowestStream+1)
-			peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
-			for range maxClosedFrames - 1 {
-				peer.sendFrames(t, m, encodeFrame(s.id, flags, 1))
+			go io.Copy(io.Discard, peer.conn) // read our flagLast frames
+			const numClosed = 10
+			for i := range uint32(numClosed) {
+				s := peer.acceptStream(t, m, idLowestStream+1+2*i)
+				peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
 			}
-			peer.writeFrames(t, encodeFrame(s.id, flags, 1))
+			open := peer.acceptStream(t, m, idLowestStream+1+2*numClosed)
+			go io.Copy(io.Discard, open)
+
+			// sendStale sends n stale frames, spread across the closed streams
+			sendStale := func(n int) {
+				t.Helper()
+				peer.sendManyFrames(t, m, n, func(i int) []byte {
+					return encodeFrame(idLowestStream+1+2*uint32(i%numClosed), flags, 1)
+				})
+			}
+			sendStale(maxStaleFrames)
+
+			// frames for an open stream don't earn credit, but closing one does
+			peer.sendFrames(t, m, encodeFrame(open.id, 0, 1))
+			if err := open.Close(); err != nil {
+				t.Fatal(err)
+			}
+			sendStale(maxClosedFrames)
+
+			peer.writeFrames(t, encodeFrame(idLowestStream+1, flags, 1))
 			if _, err := m.AcceptStream(); !errors.Is(err, ErrStreamFlood) {
 				t.Fatalf("flags %v: expected ErrStreamFlood, got %v", flags, err)
 			}
 		})
 	}
+}
+
+// TestManyCancelledStreams ensures that closing stream after stream, each of
+// which the peer keeps sending maxClosedFrames frames for, does not close the
+// mux, even if the peer sends no other frames.
+func TestManyCancelledStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		go io.Copy(io.Discard, peer.conn) // read our flagLast frames
+		const rounds = 2 * maxStaleFrames / maxClosedFrames
+		for i := range uint32(rounds) {
+			s := peer.acceptStream(t, m, idLowestStream+1+2*i)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			peer.sendManyFrames(t, m, maxClosedFrames, func(int) []byte {
+				return encodeFrame(s.id, 0, 1)
+			})
+		}
+	})
 }
 
 // TestStaleFramesInactive ensures that stale frames don't keep a mux open.
@@ -1033,75 +1098,35 @@ func TestStaleFramesInactive(t *testing.T) {
 	})
 }
 
-// TestRecentStaleStream ensures that a recent stale stream is untracked once it
-// is no longer recent.
-func TestRecentStaleStream(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m, peer := newPipeMux(t)
-		s := peer.acceptStream(t, m, idLowestStream+1)
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		peer.sendFrames(t, m, encodeFrame(s.id, 0, 1), encodeFrame(s.id, flagLast))
-
-		// sendSwept sends a stale frame and returns s's entry after a sweep
-		sendSwept := func() (staleStream, bool) {
-			t.Helper()
-			m.mu.Lock()
-			m.staleSweepAt = 0
-			m.mu.Unlock()
-			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1))
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			ss, ok := m.staleStreams[s.id]
-			return ss, ok
-		}
-		if ss, _ := sendSwept(); !ss.recent || ss.frames != 3 {
-			t.Fatalf("expected recent entry with 3 frames, got %+v", ss)
-		}
-
-		// simulate the peer opening recentStreams more streams
-		m.mu.Lock()
-		m.peerHighestID += 2 * recentStreams
-		m.mu.Unlock()
-		if _, ok := sendSwept(); ok {
-			t.Fatal("expected entry to be deleted")
-		}
-		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
-		if ss, _ := sendSwept(); ss.recent || ss.frames != 2 {
-			t.Fatalf("expected non-recent entry with 2 frames, got %+v", ss)
-		}
-	})
-}
-
-// TestLongLivedStreamClose ensures that frames for a stream that was open for
-// longer than the window are still discarded after it closes, until enough
-// streams have been opened after it closed.
-func TestLongLivedStreamClose(t *testing.T) {
+// TestOldStreamStale ensures that frames for a closed stream of either side
+// stay stale however many streams are opened after it, so long-lived streams
+// need no special handling.
+func TestOldStreamStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
 		theirs := peer.acceptStream(t, m, idLowestStream+1)
 		ours := blockWriteLoop(t, m)
-
-		// simulate each side opening maxStreams streams while both stay open
-		m.mu.Lock()
-		m.peerHighestID += idWindow
-		m.nextID += idWindow
-		m.mu.Unlock()
 		for _, s := range []*Stream{theirs, ours} {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			// older peers can send frames after their flagLast frame
-			peer.sendFrames(t, m, encodeFrame(s.id, 0, 1), encodeFrame(s.id, flagLast), encodeFrame(s.id, 0, 1))
 		}
 
-		// once the peer has opened maxStreams streams after ours closed, frames
-		// for it are an error
+		// simulate each side opening many more streams after the close
 		m.mu.Lock()
-		m.peerHighestID += idWindow
+		m.peerHighestID += 2 * idWindow
+		m.ourHighestID += 2 * idWindow
 		m.mu.Unlock()
-		peer.writeFrames(t, encodeFrame(theirs.id, 0, 1))
+		peer.sendFrames(t, m, encodeFrame(theirs.id, 0, 1), encodeFrame(ours.id, 0, 1))
+	})
+}
+
+// TestOwnStreamNeverDialed ensures that a frame for one of our IDs that we have
+// not dialed yet is an error, even before we dial any stream.
+func TestOwnStreamNeverDialed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		peer.writeFrames(t, encodeFrame(idWrap-3, 0, 1)) // ours (even), near wraparound
 		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
@@ -1118,12 +1143,12 @@ func TestFirstFrameAfterClose(t *testing.T) {
 		}
 		peer.sendFrames(t, m, encodeFrame(s.id, flagFirst, 'w'))
 		m.mu.Lock()
-		n, ss := len(m.streams), m.staleStreams[s.id]
+		n, credit := len(m.streams), m.staleCredit
 		m.mu.Unlock()
 		if n != 0 {
 			t.Fatalf("expected no open streams, got %v", n)
-		} else if ss.frames != 1 {
-			t.Fatalf("expected 1 discarded frame, got %v", ss.frames)
+		} else if credit != maxStaleFrames-1 {
+			t.Fatalf("expected 1 discarded frame, got %v", maxStaleFrames-credit)
 		}
 		peer.sendFrames(t, m, encodeFrame(s.id, flagLast))
 
