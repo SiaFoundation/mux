@@ -111,6 +111,47 @@ func recentPeerSlot(id uint32) uint32 {
 	return id / 2 % recentPeerStreams
 }
 
+// deadlinePassed reports whether a non-zero deadline has expired.
+func deadlinePassed(deadline time.Time) bool {
+	return !deadline.IsZero() && !time.Now().Before(deadline)
+}
+
+// deadlineMovedEarlier reports whether t is a non-zero deadline sooner than old.
+func deadlineMovedEarlier(old, t time.Time) bool {
+	return !t.IsZero() && (old.IsZero() || t.Before(old))
+}
+
+// A deadlineTimer wakes a sync.Cond when a deadline expires.
+type deadlineTimer struct {
+	timer    *time.Timer
+	deadline time.Time
+}
+
+// wait waits for cond or the deadline. The caller must hold cond.L.
+func (dt *deadlineTimer) wait(cond *sync.Cond, deadline time.Time) {
+	if !deadline.Equal(dt.deadline) {
+		dt.stop()
+		dt.deadline = deadline
+		if !deadline.IsZero() {
+			dt.timer = time.AfterFunc(time.Until(deadline), func() {
+				// lock so the broadcast cannot race ahead of Wait
+				cond.L.Lock()
+				cond.Broadcast()
+				cond.L.Unlock()
+			})
+		}
+	}
+	cond.Wait()
+}
+
+// stop stops the timer, if any.
+func (dt *deadlineTimer) stop() {
+	if dt.timer != nil {
+		dt.timer.Stop()
+		dt.timer = nil
+	}
+}
+
 // headID returns the newest ID allocated by the side that allocated id: the
 // last ID we dialed, or the highest ID the peer opened (0 if none). The caller
 // must hold m.mu.
@@ -175,19 +216,12 @@ func (m *Mux) writeBufFor(covert bool) (buf *[]byte, maxBufSize int) {
 
 // bufferFrame blocks until it can store a frame for s in m.writeBuf (or, for
 // covert streams, m.covertBuf). It returns early with an error if m.err or
-// s.err is set, or if the deadline expires. Close sets s.err under m.mu, so
-// re-checking s.err under m.mu guarantees that no frame can be buffered behind
-// the stream's flagLast frame.
-func (m *Mux) bufferFrame(s *Stream, payload []byte, deadline time.Time) error {
+// s.err is set, or if s.wd passes. Close sets s.err under m.mu, so re-checking
+// s.err under m.mu guarantees that no frame can be buffered behind the
+// stream's flagLast frame.
+func (m *Mux) bufferFrame(s *Stream, payload []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !deadline.IsZero() {
-		if !time.Now().Before(deadline) {
-			return os.ErrDeadlineExceeded
-		}
-		timer := time.AfterFunc(time.Until(deadline), m.bufferCond.Broadcast) // nice
-		defer timer.Stop()
-	}
 	// block until we can add the frame to the buffer
 	buf, maxBufSize := m.writeBufFor(s.covert)
 	streamErr := func() error {
@@ -195,12 +229,15 @@ func (m *Mux) bufferFrame(s *Stream, payload []byte, deadline time.Time) error {
 		defer s.cond.L.Unlock()
 		return s.err
 	}
-	for len(*buf)+frameHeaderSize+len(payload) > maxBufSize && m.err == nil && streamErr() == nil && (deadline.IsZero() || time.Now().Before(deadline)) {
-		m.bufferCond.Wait()
+	var dt deadlineTimer
+	for len(*buf)+frameHeaderSize+len(payload) > maxBufSize && m.err == nil && streamErr() == nil && !deadlinePassed(s.wd) {
+		dt.wait(&m.bufferCond, s.wd)
 	}
+	dt.stop()
 	if m.err != nil {
 		return m.err
-	} else if !deadline.IsZero() && !time.Now().Before(deadline) {
+	} else if deadlinePassed(s.wd) {
+		m.bufferCond.Signal() // pass on the wakeup
 		return os.ErrDeadlineExceeded
 	}
 
@@ -622,13 +659,14 @@ type Stream struct {
 	m          *Mux
 	id         uint32
 	covert     bool
-	needAccept bool // managed by Mux
+	needAccept bool      // managed by Mux
+	wd         time.Time // write deadline; managed by Mux
 
 	cond        sync.Cond // guards + synchronizes subsequent fields
 	established bool      // has the first frame been sent?
 	err         error
 	readBuf     []byte
-	rd, wd      time.Time // deadlines
+	rd          time.Time // read deadline
 }
 
 // LocalAddr returns the underlying connection's LocalAddr.
@@ -637,37 +675,36 @@ func (s *Stream) LocalAddr() net.Addr { return s.m.conn.LocalAddr() }
 // RemoteAddr returns the underlying connection's RemoteAddr.
 func (s *Stream) RemoteAddr() net.Addr { return s.m.conn.RemoteAddr() }
 
-// SetDeadline sets the read and write deadlines associated with the Stream. It
-// is equivalent to calling both SetReadDeadline and SetWriteDeadline.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Read or Write calls, only
-// future calls.
+// SetDeadline sets the deadline for pending and future reads and writes.
+// A zero value for t means reads and writes will not time out. It is
+// equivalent to calling both SetReadDeadline and SetWriteDeadline.
 func (s *Stream) SetDeadline(t time.Time) error {
 	s.SetReadDeadline(t)
 	s.SetWriteDeadline(t)
 	return nil
 }
 
-// SetReadDeadline sets the read deadline associated with the Stream.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Read calls, only future calls.
+// SetReadDeadline sets the deadline for pending and future reads.
+// A zero value for t means reads will not time out.
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.cond.L.Lock()
 	defer s.cond.L.Unlock()
+	if deadlineMovedEarlier(s.rd, t) {
+		s.cond.Broadcast()
+	}
 	s.rd = t
 	return nil
 }
 
-// SetWriteDeadline sets the write deadline associated with the Stream.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Write calls, only future
-// calls.
+// SetWriteDeadline sets the deadline for pending and future writes.
+// A zero value for t means writes will not time out.
 func (s *Stream) SetWriteDeadline(t time.Time) error {
-	s.cond.L.Lock()
-	defer s.cond.L.Unlock()
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	// bufferCond is shared by all streams, so only wake it if necessary
+	if deadlineMovedEarlier(s.wd, t) {
+		s.m.bufferCond.Broadcast()
+	}
 	s.wd = t
 	return nil
 }
@@ -696,19 +733,18 @@ func (s *Stream) Read(p []byte) (int, error) {
 		// developer error: peer doesn't know this Stream exists yet
 		panic("mux: Read called before Write on newly-Dialed Stream")
 	}
-	if !s.rd.IsZero() {
-		defer time.AfterFunc(time.Until(s.rd), s.cond.Broadcast).Stop()
+	var dt deadlineTimer
+	for len(s.readBuf) == 0 && s.err == nil && !deadlinePassed(s.rd) {
+		dt.wait(&s.cond, s.rd)
 	}
-	for len(s.readBuf) == 0 && s.err == nil && (s.rd.IsZero() || time.Now().Before(s.rd)) {
-		s.cond.Wait()
-	}
+	dt.stop()
 	n := copy(p, s.readBuf)
 	s.readBuf = s.readBuf[n:]
 
 	err := s.err
 	if err == ErrPeerClosedStream {
 		err = io.EOF
-	} else if !(s.rd.IsZero() || time.Now().Before(s.rd)) {
+	} else if deadlinePassed(s.rd) {
 		err = os.ErrDeadlineExceeded
 	} else if err != nil {
 		s.readBuf = nil // if the error is fatal, drop the rest of the buffer
@@ -728,14 +764,13 @@ func (s *Stream) Write(p []byte) (n int, err error) {
 		// check for error
 		s.cond.L.Lock()
 		err = s.err
-		deadline := s.wd
 		s.cond.L.Unlock()
 		if err != nil {
 			return
 		}
 		// write next frame's worth of data
 		payload := buf.Next(s.m.settings.maxPayloadSize())
-		err = s.m.bufferFrame(s, payload, deadline)
+		err = s.m.bufferFrame(s, payload)
 		if err != nil {
 			return
 		}

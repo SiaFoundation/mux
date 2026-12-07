@@ -100,29 +100,21 @@ func (s *Stream) RemoteAddr() net.Addr {
 	return s.s3.RemoteAddr()
 }
 
-// SetDeadline sets the read and write deadlines associated with the Stream. It
-// is equivalent to calling both SetReadDeadline and SetWriteDeadline.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Read or Write calls, only
-// future calls.
+// SetDeadline sets the deadline for pending and future reads and writes.
+// A zero value for t means reads and writes will not time out. It is
+// equivalent to calling both SetReadDeadline and SetWriteDeadline.
 func (s *Stream) SetDeadline(t time.Time) error {
 	return s.s3.SetDeadline(t)
 }
 
-// SetReadDeadline sets the read deadline associated with the Stream.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Read calls, only future calls.
+// SetReadDeadline sets the deadline for pending and future reads.
+// A zero value for t means reads will not time out.
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	return s.s3.SetReadDeadline(t)
 }
 
-// SetWriteDeadline sets the write deadline associated with the Stream.
-//
-// This implementation does not entirely conform to the net.Conn interface:
-// setting a new deadline does not affect pending Write calls, only future
-// calls.
+// SetWriteDeadline sets the deadline for pending and future writes.
+// A zero value for t means writes will not time out.
 func (s *Stream) SetWriteDeadline(t time.Time) error {
 	return s.s3.SetWriteDeadline(t)
 }

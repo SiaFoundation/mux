@@ -491,9 +491,86 @@ func TestDeadline(t *testing.T) {
 	}
 }
 
-// TestSetWriteDeadlineDuringWrite checks, under the race detector, that Write
-// reads the write deadline while holding the Stream's lock, so that it does not
-// race with SetWriteDeadline.
+// TestDeadlineUnblocksPendingCalls ensures that deadlines apply to pending
+// Read and Write calls.
+func TestDeadlineUnblocksPendingCalls(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		set          func(*Stream, time.Time) error
+		readTimeout  bool
+		writeTimeout bool
+		reschedule   bool
+	}{
+		{"read", (*Stream).SetReadDeadline, true, false, false},
+		{"write", (*Stream).SetWriteDeadline, false, true, false},
+		{"both", (*Stream).SetDeadline, true, true, false},
+		{"reschedule", (*Stream).SetDeadline, true, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, _ := newPipeMux(t)
+				s := blockWriteLoop(t, m)
+				if test.reschedule {
+					s.SetDeadline(time.Now().Add(time.Second))
+				}
+				readDone := make(chan error, 1)
+				go func() {
+					_, err := s.Read(make([]byte, 1))
+					readDone <- err
+				}()
+				writeDone := make(chan error, 1)
+				go func() {
+					_, err := s.Write(make([]byte, m.settings.PacketSize*20))
+					writeDone <- err
+				}()
+				expectTimeout := func(op string, done <-chan error, timeout bool) {
+					t.Helper()
+					select {
+					case err := <-done:
+						if !timeout {
+							t.Fatalf("%s returned before its deadline: %v", op, err)
+						} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+							t.Fatalf("expected %v from %s, got %v", os.ErrDeadlineExceeded, op, err)
+						}
+					default:
+						if timeout {
+							t.Fatalf("%s is still blocked after its deadline", op)
+						}
+					}
+				}
+				expectBlocked := func() {
+					t.Helper()
+					synctest.Wait()
+					expectTimeout("Read", readDone, false)
+					expectTimeout("Write", writeDone, false)
+				}
+				expectBlocked()
+
+				if test.reschedule {
+					// extend, then clear, the deadline
+					s.SetDeadline(time.Now().Add(2 * time.Second))
+					time.Sleep(time.Second)
+					expectBlocked()
+					s.SetDeadline(time.Time{})
+					time.Sleep(time.Second)
+					expectBlocked()
+
+					test.set(s, time.Now().Add(time.Second))
+					expectBlocked()
+					time.Sleep(time.Second)
+				} else {
+					test.set(s, time.Now())
+				}
+				synctest.Wait()
+				expectTimeout("Read", readDone, test.readTimeout)
+				expectTimeout("Write", writeDone, test.writeTimeout)
+			})
+		})
+	}
+}
+
+// TestSetWriteDeadlineDuringWrite checks for races between Write and
+// SetWriteDeadline.
 func TestSetWriteDeadlineDuringWrite(t *testing.T) {
 	m1, m2 := newTestingPair(t)
 	handleStreams(m2, func(s *Stream) error {
