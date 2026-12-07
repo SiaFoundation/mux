@@ -230,9 +230,11 @@ func (m *Mux) bufferFrame(s *Stream, payload []byte) error {
 		return s.err
 	}
 	var dt deadlineTimer
+	s.pendingWrites++
 	for len(*buf)+frameHeaderSize+len(payload) > maxBufSize && m.err == nil && streamErr() == nil && !deadlinePassed(s.wd) {
 		dt.wait(&m.bufferCond, s.wd)
 	}
+	s.pendingWrites--
 	dt.stop()
 	if m.err != nil {
 		return m.err
@@ -656,11 +658,12 @@ func AcceptAnonymous(conn net.Conn, theirVersion uint8) (*Mux, error) {
 // A Stream is a duplex connection multiplexed over a net.Conn. It implements
 // the net.Conn interface.
 type Stream struct {
-	m          *Mux
-	id         uint32
-	covert     bool
-	needAccept bool      // managed by Mux
-	wd         time.Time // write deadline; managed by Mux
+	m             *Mux
+	id            uint32
+	covert        bool
+	needAccept    bool      // managed by Mux
+	wd            time.Time // write deadline; managed by Mux
+	pendingWrites int       // bufferFrame calls waiting on wd; managed by Mux
 
 	cond        sync.Cond // guards + synchronizes subsequent fields
 	established bool      // has the first frame been sent?
@@ -702,7 +705,7 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
 	// bufferCond is shared by all streams, so only wake it if necessary
-	if deadlineMovedEarlier(s.wd, t) {
+	if s.pendingWrites > 0 && deadlineMovedEarlier(s.wd, t) {
 		s.m.bufferCond.Broadcast()
 	}
 	s.wd = t
