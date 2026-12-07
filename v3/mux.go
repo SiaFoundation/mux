@@ -51,11 +51,6 @@ const (
 	// stream beyond it.
 	maxStreams = 1 << 20
 
-	// idWindow is the number of IDs that a side allocates for maxStreams
-	// streams, since IDs advance by 2. The peer cannot open a stream further
-	// behind its newest one.
-	idWindow = 2 * maxStreams
-
 	// idWrap is the stream ID at which DialStream wraps back to
 	// idLowestStream.
 	idWrap = math.MaxUint32 >> 2
@@ -396,9 +391,8 @@ func (m *Mux) readLoop() {
 				m.mu.Unlock()
 				continue
 			}
-			// received a frame for a stream that we don't know at all, or a
-			// new stream behind the window
-			if h.flags&flagFirst == 0 || (m.isStale(h.id) && idDist(h.id, m.headID(h.id)) >= idWindow) {
+			// received a frame for a stream that we don't know at all
+			if h.flags&flagFirst == 0 {
 				m.setErrLocked(fmt.Errorf("%w (%v) (covert=%v, length=%v, flags=%v)", ErrUnknownStream, h.id, covert, h.length, h.flags))
 				m.mu.Unlock()
 				return

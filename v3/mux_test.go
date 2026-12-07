@@ -1114,8 +1114,8 @@ func TestOldStreamStale(t *testing.T) {
 
 		// simulate each side opening many more streams after the close
 		m.mu.Lock()
-		m.peerHighestID += 2 * idWindow
-		m.ourHighestID += 2 * idWindow
+		m.peerHighestID += 4 * maxStreams
+		m.ourHighestID += 4 * maxStreams
 		m.mu.Unlock()
 		peer.sendFrames(t, m, encodeFrame(theirs.id, 0, 1), encodeFrame(ours.id, 0, 1))
 	})
@@ -1157,14 +1157,13 @@ func TestFirstFrameAfterClose(t *testing.T) {
 	})
 }
 
-// TestFirstFrameBehindWindow ensures that the peer cannot open a stream behind
-// the window.
-func TestFirstFrameBehindWindow(t *testing.T) {
+// TestFirstFrameFarBehind ensures that the peer can open a stream with an ID far
+// behind its newest one.
+func TestFirstFrameFarBehind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
-		peer.acceptStream(t, m, idLowestStream+1+2*idWindow)
-		peer.writeFrames(t, encodeFrame(idLowestStream+1, flagFirst|flagLast))
-		expectMuxErr(t, m, ErrUnknownStream)
+		peer.acceptStream(t, m, idLowestStream+1+4*maxStreams)
+		peer.acceptStream(t, m, idLowestStream+1)
 	})
 }
 
