@@ -1126,7 +1126,7 @@ func TestOldStreamStale(t *testing.T) {
 func TestOwnStreamNeverDialed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, peer := newPipeMux(t)
-		peer.writeFrames(t, encodeFrame(idWrap-3, 0, 1)) // ours (even), near wraparound
+		peer.writeFrames(t, encodeFrame(idWrap/2+1, 0, 1)) // ours (even), in the upper half of the ID space
 		expectMuxErr(t, m, ErrUnknownStream)
 	})
 }
@@ -1381,6 +1381,13 @@ func TestCloseWriteRace(t *testing.T) {
 		}
 		t.Fatalf("m2 closed unexpectedly: %v", err)
 	case <-time.After(200 * time.Millisecond):
+	}
+
+	m2.mu.Lock()
+	credit := m2.staleCredit
+	m2.mu.Unlock()
+	if credit != maxStaleFrames {
+		t.Fatalf("m2 discarded %d frames written after Close", maxStaleFrames-credit)
 	}
 
 	m1.Close()
