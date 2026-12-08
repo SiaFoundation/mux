@@ -712,187 +712,19 @@ func (c *statsConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func TestCovertStream(t *testing.T) {
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	const testTimeout = 5 * time.Second
-	waitErr := func(name string, ch <-chan error) error {
-		select {
-		case err := <-ch:
-			return err
-		case <-time.After(testTimeout):
-			return fmt.Errorf("timed out waiting for %s", name)
+func TestIgnoreLegacyCovertPadding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		// A legacy peer can place a stream frame in otherwise unused padding.
+		const oldID, regularID = idLowestStream + 1, idLowestStream + 3
+		padding := append([]byte{0b10}, encodeFrame(oldID, flagFirst)...)
+		peer.sendFrames(t, m, encodeFrame(idKeepalive, 0), padding)
+
+		s := peer.acceptStream(t, m, regularID)
+		if s.id != regularID {
+			t.Fatalf("accepted stream %v, want regular stream %v", s.id, regularID)
 		}
-	}
-	waitReady := func(name string, ch <-chan struct{}) error {
-		select {
-		case <-ch:
-			return nil
-		case <-time.After(testTimeout):
-			return fmt.Errorf("timed out waiting for %s", name)
-		}
-	}
-
-	clientDone := make(chan struct{})
-	var signalClientDoneOnce sync.Once
-	signalClientDone := func() {
-		signalClientDoneOnce.Do(func() { close(clientDone) })
-	}
-	defer signalClientDone()
-
-	serverCh := make(chan error, 1)
-	go func() {
-		serverCh <- func() error {
-			conn, err := l.Accept()
-			if err != nil {
-				return err
-			}
-			m, err := AcceptAnonymous(conn, 3)
-			if err != nil {
-				return err
-			}
-			defer m.Close()
-			// regular stream arrives first since covert data is in the padding
-			s, err := m.AcceptStream()
-			if err != nil {
-				return err
-			}
-			defer s.Close()
-
-			// read s in a goroutine to unblock the readLoop for the covert frame
-			type readRes struct {
-				data []byte
-				err  error
-			}
-			readChan := make(chan readRes, 1)
-			go func() {
-				buf := make([]byte, 100)
-				n, err := s.Read(buf)
-				readChan <- readRes{buf[:n], err}
-			}()
-
-			// accept covert stream
-			cs, err := m.AcceptStream()
-			if err != nil {
-				return err
-			}
-			defer cs.Close()
-
-			// respond to covert stream
-			buf := make([]byte, 100)
-			n, err := cs.Read(buf)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(cs, "hello, %s!", buf[:n]); err != nil {
-				return err
-			}
-			if err := cs.Close(); err != nil {
-				return err
-			}
-
-			// respond to regular stream
-			res := <-readChan
-			if res.err != nil {
-				return res.err
-			}
-			if _, err := fmt.Fprintf(s, "hello, %s!", res.data); err != nil {
-				return err
-			}
-			select {
-			case <-clientDone:
-			case <-time.After(testTimeout):
-				return errors.New("timed out waiting for client to read responses")
-			}
-			return m.Close()
-		}()
-	}()
-
-	conn, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn = &statsConn{Conn: conn} // track raw number of bytes on wire
-
-	m, err := DialAnonymous(conn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-
-	covertCh := make(chan error, 1)
-	bufChan := make(chan struct{})
-	go func() {
-		s := m.DialCovertStream()
-		defer s.Close()
-		buf := make([]byte, 100)
-		if _, err := s.Write([]byte("covert")); err != nil {
-			covertCh <- err
-			return
-		}
-		bufChan <- struct{}{}
-		if n, err := io.ReadFull(s, buf[:14]); err != nil {
-			covertCh <- err
-		} else if string(buf[:n]) != "hello, covert!" {
-			covertCh <- fmt.Errorf("bad hello: %s %x", buf[:n], buf[:n])
-		} else {
-			covertCh <- s.Close()
-		}
-	}()
-
-	// to generate padding for covert stream, send a regular packet
-	s := m.DialStream()
-	if err := waitReady("covert stream to buffer", bufChan); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 100)
-	if _, err := s.Write([]byte("world")); err != nil {
-		t.Log(waitErr("server", serverCh))
-		t.Fatal(err)
-	} else if n, err := io.ReadFull(s, buf[:13]); err != nil {
-		t.Log(waitErr("server", serverCh))
-		t.Fatal(err)
-	} else if string(buf[:n]) != "hello, world!" {
-		t.Fatalf("bad hello: %s", buf[:n])
-	}
-
-	if err := waitErr("covert stream", covertCh); err != nil && err != ErrPeerClosedConn {
-		t.Fatal(err)
-	}
-	signalClientDone()
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
-	} else if err := waitErr("server", serverCh); err != nil && err != ErrPeerClosedStream {
-		t.Fatal(err)
-	}
-	// amount of data transferred should be the same as without covert stream
-	expWritten := 32 + // key exchange
-		connSettingsSize + chachaPoly1305TagSize + // settings
-		m.settings.PacketSize // "world"
-
-	expRead := 32 + 64 + // key exchange
-		connSettingsSize + chachaPoly1305TagSize + // settings
-		m.settings.PacketSize // "hello, world!"
-
-	w := int(atomic.LoadInt32(&conn.(*statsConn).w))
-	r := int(atomic.LoadInt32(&conn.(*statsConn).r))
-
-	// NOTE: either peer may have sent the Close packet, or both; we don't care
-	// either way
-	if w > expWritten {
-		expWritten += m.settings.PacketSize
-	}
-	if r > expRead {
-		expRead += m.settings.PacketSize
-	}
-	if w != expWritten {
-		t.Errorf("wrote %v bytes, expected %v", w, expWritten)
-	}
-	if r != expRead {
-		t.Errorf("read %v bytes, expected %v", r, expRead)
-	}
+	})
 }
 
 func TestWriteAfterStreamClose(t *testing.T) {
@@ -1312,7 +1144,7 @@ func TestConcurrentFirstWrites(t *testing.T) {
 		buf := make([]byte, len(payload))
 		var flags []uint16
 		for len(flags) < 2 {
-			h, _, _, err := peer.nextFrame(buf)
+			h, _, err := peer.nextFrame(buf)
 			if err != nil {
 				t.Fatal(err)
 			} else if h.id == s.id {
@@ -1684,99 +1516,6 @@ func BenchmarkConn(b *testing.B) {
 	}
 }
 
-func BenchmarkCovertStream(b *testing.B) {
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer l.Close()
-	serverCh := make(chan error, 1)
-	go func() {
-		serverCh <- func() error {
-			conn, err := l.Accept()
-			if err != nil {
-				return err
-			}
-			m, err := AcceptAnonymous(conn, 3)
-			if err != nil {
-				return err
-			}
-
-			// background stream, to provide padding for covert streams
-			bs, err := m.AcceptStream()
-			if err != nil {
-				return err
-			}
-			defer bs.Close()
-			go io.Copy(bs, bs)
-
-			cs, err := m.AcceptStream()
-			if err != nil {
-				return err
-			}
-
-			for n := 0; n < b.N*defaultConnSettings.maxPayloadSize(); {
-				buf := make([]byte, defaultConnSettings.maxPayloadSize())
-				r, err := cs.Read(buf)
-				if err != nil {
-					return err
-				}
-				n += r
-			}
-			cs.Write([]byte{1})
-			cs.Close()
-			return m.Close()
-		}()
-	}()
-	defer func() {
-		if err := <-serverCh; err != nil && err != ErrPeerClosedConn {
-			b.Fatal(err)
-		}
-	}()
-
-	conn, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		b.Fatal(err)
-	}
-	m, err := DialAnonymous(conn)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer m.Close()
-
-	// background stream, to provide padding for covert streams
-	backBuf := make([]byte, 100)
-	for i := range backBuf {
-		backBuf[i] = 0x77
-	}
-	bs := m.DialStream()
-	defer bs.Close()
-	if _, err := bs.Write(backBuf); err != nil {
-		b.Fatal(err)
-	}
-	go io.Copy(bs, bs)
-
-	// open each stream in a separate goroutine
-	bufSize := defaultConnSettings.maxPayloadSize()
-	buf := make([]byte, bufSize)
-	for i := range buf {
-		buf[i] = 0xFF
-	}
-	b.ResetTimer()
-	b.SetBytes(int64(bufSize))
-	b.ReportAllocs()
-	start := time.Now()
-	cs := m.DialCovertStream()
-	defer cs.Close()
-	for i := 0; i < b.N; i++ {
-		if _, err := cs.Write(buf); err != nil {
-			b.Fatal(err)
-		}
-	}
-	cs.Read(buf[:1]) // ensure that server received all frames
-	b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "frames/sec")
-}
-
 func TestCloseAfterTimeout(t *testing.T) {
 	if testing.Short() {
 		t.SkipNow()
@@ -1834,71 +1573,53 @@ func TestCloseAfterTimeout(t *testing.T) {
 // the next Close instead closes the Mux with ErrWriteBacklog, waking blocked
 // calls.
 func TestCloseWriteBacklog(t *testing.T) {
-	tests := []struct {
-		name   string
-		covert bool
-	}{
-		{"regular", false},
-		{"covert", true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				m, _ := newPipeMux(t)
-				blockWriteLoop(t, m) // leaves both buffers empty
-				dial := func() *Stream {
-					s := m.DialStream()
-					s.covert = test.covert
-					return s
-				}
-				// the peer never reads, so mark the stream as established
-				// instead of writing to it
-				closeEstablished := func() error {
-					s := dial()
-					s.established = true
-					return s.Close()
-				}
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := newPipeMux(t)
+		blockWriteLoop(t, m) // leaves the write buffer empty
+		// the peer never reads, so mark the stream as established
+		// instead of writing to it
+		closeEstablished := func() error {
+			s := m.DialStream()
+			s.established = true
+			return s.Close()
+		}
 
-				m.mu.Lock()
-				_, maxBufSize := m.writeBufFor(test.covert)
-				m.mu.Unlock()
-				for range (maxBufSize + maxQueuedCloseFrames*frameHeaderSize) / frameHeaderSize {
-					if err := closeEstablished(); err != nil {
-						t.Fatal(err)
-					}
-				}
+		maxBufSize := m.maxWriteBufSize()
+		for range (maxBufSize + maxQueuedCloseFrames*frameHeaderSize) / frameHeaderSize {
+			if err := closeEstablished(); err != nil {
+				t.Fatal(err)
+			}
+		}
 
-				// the buffer is past its usual size, so these block
-				acceptErr := make(chan error, 1)
-				go func() {
-					_, err := m.AcceptStream()
-					acceptErr <- err
-				}()
-				writeErr := make(chan error, 1)
-				go func() {
-					_, err := dial().Write([]byte{1})
-					writeErr <- err
-				}()
-				synctest.Wait()
+		// the buffer is past its usual size, so these block
+		acceptErr := make(chan error, 1)
+		go func() {
+			_, err := m.AcceptStream()
+			acceptErr <- err
+		}()
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := m.DialStream().Write([]byte{1})
+			writeErr <- err
+		}()
+		synctest.Wait()
 
-				m.mu.Lock()
-				bufLen := len(m.writeBuf) + len(m.covertBuf)
-				m.mu.Unlock()
-				if err := closeEstablished(); err != ErrWriteBacklog {
-					t.Fatalf("expected ErrWriteBacklog, got %v", err)
-				} else if err := <-acceptErr; err != ErrWriteBacklog {
-					t.Fatalf("expected AcceptStream to return ErrWriteBacklog, got %v", err)
-				} else if err := <-writeErr; err != ErrWriteBacklog {
-					t.Fatalf("expected Write to return ErrWriteBacklog, got %v", err)
-				}
-				m.mu.Lock()
-				defer m.mu.Unlock()
-				if len(m.writeBuf)+len(m.covertBuf) != bufLen {
-					t.Fatal("Close buffered a flagLast frame beyond the limit")
-				}
-			})
-		})
-	}
+		m.mu.Lock()
+		bufLen := len(m.writeBuf)
+		m.mu.Unlock()
+		if err := closeEstablished(); err != ErrWriteBacklog {
+			t.Fatalf("expected ErrWriteBacklog, got %v", err)
+		} else if err := <-acceptErr; err != ErrWriteBacklog {
+			t.Fatalf("expected AcceptStream to return ErrWriteBacklog, got %v", err)
+		} else if err := <-writeErr; err != ErrWriteBacklog {
+			t.Fatalf("expected Write to return ErrWriteBacklog, got %v", err)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if len(m.writeBuf) != bufLen {
+			t.Fatal("Close buffered a flagLast frame beyond the limit")
+		}
+	})
 }
 
 // TestCloseWithFullBuffer ensures that Close does not block when the write
@@ -1906,89 +1627,74 @@ func TestCloseWriteBacklog(t *testing.T) {
 // sends its frames followed by exactly one flagLast frame, in close order,
 // after which the buffer is back to its initial capacity.
 func TestCloseWithFullBuffer(t *testing.T) {
-	tests := []struct {
-		name    string
-		dial    func(*Mux) *Stream
-		streams int
-	}{
-		{"regular", (*Mux).DialStream, 20},
-		{"covert", (*Mux).DialCovertStream, 4},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				m, peer := newPipeMux(t)
-				buf := make([]byte, m.settings.maxPayloadSize())
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		buf := make([]byte, m.settings.maxPayloadSize())
 
-				// background stream, to block the writeLoop before filling
-				// either buffer
-				bs := blockWriteLoop(t, m)
-				payload := bytes.Repeat([]byte{42}, m.settings.maxPayloadSize()/2-frameHeaderSize)
-				streams := make([]*Stream, test.streams)
-				expFlags := make(map[uint32]uint16)
-				for i := range streams {
-					streams[i] = test.dial(m)
-					if _, err := streams[i].Write(payload); err != nil {
-						t.Fatal(err)
-					}
-					expFlags[streams[i].id] = flagFirst
+		// background stream, to block the writeLoop before filling the buffer
+		bs := blockWriteLoop(t, m)
+		payload := bytes.Repeat([]byte{42}, m.settings.maxPayloadSize()/2-frameHeaderSize)
+		streams := make([]*Stream, 20)
+		expFlags := make(map[uint32]uint16)
+		for i := range streams {
+			streams[i] = m.DialStream()
+			if _, err := streams[i].Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			expFlags[streams[i].id] = flagFirst
+		}
+		bufCap := func() int {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return cap(m.writeBuf)
+		}
+		initCap := bufCap()
+		for _, s := range streams {
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			} else if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if bufCap() <= initCap {
+			t.Fatal("Close did not grow the buffer")
+		}
+		var closed int
+		for len(expFlags) > 0 {
+			h, p, err := peer.nextFrame(buf)
+			if err != nil {
+				t.Fatal(err)
+			} else if h.id == bs.id || h.id == idKeepalive {
+				continue
+			}
+			if flags, ok := expFlags[h.id]; !ok || h.flags != flags {
+				t.Fatalf("unexpected frame %+v", h)
+			}
+			if h.flags == flagFirst {
+				if !bytes.Equal(p, payload) {
+					t.Fatal("incorrect stream payload")
 				}
-				bufCap := func() int {
-					m.mu.Lock()
-					defer m.mu.Unlock()
-					b, _ := m.writeBufFor(streams[0].covert)
-					return cap(*b)
-				}
-				initCap := bufCap()
-				for _, s := range streams {
-					if err := s.Close(); err != nil {
-						t.Fatal(err)
-					} else if err := s.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if bufCap() <= initCap {
-					t.Fatal("Close did not grow the buffer")
-				}
-				// keepalives provide the padding for covert frames
-				var closed int
-				for len(expFlags) > 0 {
-					h, p, covert, err := peer.nextFrame(buf)
-					if err != nil {
-						t.Fatal(err)
-					} else if h.id == bs.id || h.id == idKeepalive {
-						continue
-					}
-					if flags, ok := expFlags[h.id]; !ok || h.flags != flags || covert != streams[0].covert {
-						t.Fatalf("unexpected frame %+v (covert=%v)", h, covert)
-					}
-					if h.flags == flagFirst {
-						if !bytes.Equal(p, payload) {
-							t.Fatal("incorrect stream payload")
-						}
-						expFlags[h.id] = flagLast
-					} else if h.id != streams[closed].id {
-						t.Fatalf("expected flagLast frame for stream %v (close order), got stream %v", streams[closed].id, h.id)
-					} else {
-						delete(expFlags, h.id)
-						closed++
-					}
-				}
-				if _, err := bs.Write([]byte{2}); err != nil {
-					t.Fatal(err)
-				}
-				h, p, _, err := peer.nextFrame(buf)
-				if err != nil || h.id != bs.id || !bytes.Equal(p, []byte{2}) {
-					t.Fatalf("expected background stream frame after flagLast frames, got %+v, %x, %v", h, p, err)
-				}
+				expFlags[h.id] = flagLast
+			} else if h.id != streams[closed].id {
+				t.Fatalf("expected flagLast frame for stream %v (close order), got stream %v", streams[closed].id, h.id)
+			} else {
+				delete(expFlags, h.id)
+				closed++
+			}
+		}
+		if _, err := bs.Write([]byte{2}); err != nil {
+			t.Fatal(err)
+		}
+		h, p, err := peer.nextFrame(buf)
+		if err != nil || h.id != bs.id || !bytes.Equal(p, []byte{2}) {
+			t.Fatalf("expected background stream frame after flagLast frames, got %+v, %x, %v", h, p, err)
+		}
 
-				// the writeLoop shrinks the buffer back to its initial capacity
-				if c := bufCap(); c != initCap {
-					t.Fatalf("expected buffer capacity %v, got %v", initCap, c)
-				}
-			})
-		})
-	}
+		// the writeLoop shrinks the buffer back to its initial capacity
+		if c := bufCap(); c != initCap {
+			t.Fatalf("expected buffer capacity %v, got %v", initCap, c)
+		}
+	})
 }
 
 // TestFramesAfterPeerClose ensures that frames the peer sends after its
