@@ -1201,11 +1201,22 @@ func TestOldStreamStale(t *testing.T) {
 // TestOwnStreamNeverDialed ensures that a frame for one of our IDs that we have
 // not dialed yet is an error, even before we dial any stream.
 func TestOwnStreamNeverDialed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m, peer := newPipeMux(t)
-		peer.writeFrames(t, encodeFrame(idWrap/2+1, 0, 1)) // ours (even), in the upper half of the ID space
-		expectMuxErr(t, m, ErrUnknownStream)
-	})
+	for _, tt := range []struct {
+		name  string
+		flags uint16
+	}{
+		{"unknown", 0},
+		{"peer opening", flagFirst | flagLast},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, peer := newPipeMux(t)
+				// Ours (even), in the upper half of the ID space.
+				peer.writeFrames(t, encodeFrame(idWrap/2+1, tt.flags))
+				expectMuxErr(t, m, ErrUnknownStream)
+			})
+		})
+	}
 }
 
 // TestFirstFrameAfterClose ensures that a duplicate first frame for a stream
@@ -1369,6 +1380,58 @@ func TestCloseUnestablishedStream(t *testing.T) {
 	} else if err := <-serverCh; err != nil && err != ErrPeerClosedConn {
 		t.Fatal(err)
 	}
+}
+
+func TestAcceptStreamFIFO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		// Start at the end of the ring to exercise wrapping.
+		m.mu.Lock()
+		m.acceptHead = maxPendingAccepts - 1
+		m.mu.Unlock()
+
+		const first, second = idLowestStream + 3, idLowestStream + 1
+		peer.sendFrames(t, m,
+			encodeFrame(first, flagFirst|flagLast),
+			encodeFrame(second, flagFirst|flagLast),
+		)
+		for _, want := range []uint32{first, second} {
+			s, err := m.AcceptStream()
+			if err != nil {
+				t.Fatal(err)
+			} else if s.id != want {
+				t.Fatalf("accepted stream %v, want %v", s.id, want)
+			} else if _, err := s.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected EOF from peer-closed stream, got %v", err)
+			}
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.acceptCount != 0 || len(m.streams) != 0 {
+			t.Fatal("accepted, closed streams were not removed")
+		}
+		if m.pendingAccepts[0] != nil || m.pendingAccepts[maxPendingAccepts-1] != nil {
+			t.Fatal("accept queue retained dequeued streams")
+		}
+	})
+}
+
+func TestAcceptStreamBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, peer := newPipeMux(t)
+		closedStream := func(i int) []byte {
+			return encodeFrame(idLowestStream+1+2*uint32(i), flagFirst|flagLast)
+		}
+		peer.sendManyFrames(t, m, maxPendingAccepts, closedStream)
+		if _, err := m.AcceptStream(); err != nil {
+			t.Fatal(err)
+		}
+		// Accepting a stream frees one slot, and the next stream fills it.
+		peer.sendFrames(t, m, closedStream(maxPendingAccepts))
+		peer.writeFrames(t, closedStream(maxPendingAccepts+1))
+		synctest.Wait()
+		expectMuxErr(t, m, ErrAcceptBacklog)
+	})
 }
 
 // TestCloseAfterPeerError ensures that closing a Stream that the peer has

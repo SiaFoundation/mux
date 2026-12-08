@@ -33,6 +33,7 @@ var (
 	ErrUnknownStream    = errors.New("frame received for unknown stream")
 	ErrInactiveConn     = errors.New("connection closed due to inactivity")
 	ErrWriteBacklog     = errors.New("too many frames buffered for a peer that is not reading")
+	ErrAcceptBacklog    = errors.New("too many peer streams awaiting acceptance")
 )
 
 const (
@@ -50,6 +51,13 @@ const (
 	// maxStreams is the maximum number of open streams. The peer cannot open a
 	// stream beyond it.
 	maxStreams = 1 << 20
+
+	// maxPendingAccepts bounds the number of peer-opened streams waiting for
+	// AcceptStream, including streams the peer has already closed. This limit
+	// should only be reached if the peer sends many empty opening frames (or
+	// otherwise opens streams without data for the application to read). A
+	// normal data-bearing open blocks the read loop until its payload is read.
+	maxPendingAccepts = 1024
 
 	// idWrap is the stream ID at which DialStream wraps back to
 	// idLowestStream.
@@ -77,19 +85,23 @@ type Mux struct {
 	settings connSettings
 
 	// all subsequent fields are guarded by mu
-	mu            sync.Mutex
-	cond          sync.Cond
-	streams       map[uint32]*Stream
-	nextID        uint32
-	ourHighestID  uint32                    // ID of the stream we dialed last; 0 if none
-	peerHighestID uint32                    // highest ID of a stream the peer opened; 0 if none
-	recentPeerIDs [recentPeerStreams]uint32 // IDs of streams the peer opened, indexed by ID/2
-	staleCredit   int                       // stale frames the peer may still send; see maxClosedFrames and maxStaleFrames
-	remKeepalives int
-	err           error // sticky and fatal
-	writeBuf      []byte
-	covertBuf     []byte
-	bufferCond    sync.Cond // separate cond for waking a single bufferFrame
+	mu             sync.Mutex
+	cond           sync.Cond // wakes writeLoop
+	acceptCond     sync.Cond // wakes AcceptStream
+	streams        map[uint32]*Stream
+	pendingAccepts *[maxPendingAccepts]*Stream // lazily allocated FIFO ring
+	acceptHead     int
+	acceptCount    int
+	nextID         uint32
+	ourHighestID   uint32                    // ID of the stream we dialed last; 0 if none
+	peerHighestID  uint32                    // highest ID of a stream the peer opened; 0 if none
+	recentPeerIDs  [recentPeerStreams]uint32 // IDs of streams the peer opened, indexed by ID/2
+	staleCredit    int                       // stale frames the peer may still send; see maxClosedFrames and maxStaleFrames
+	remKeepalives  int
+	err            error // sticky and fatal
+	writeBuf       []byte
+	covertBuf      []byte
+	bufferCond     sync.Cond // separate cond for waking a single bufferFrame
 }
 
 // idSpace is the number of distinct stream IDs before wraparound.
@@ -198,8 +210,11 @@ func (m *Mux) setErrLocked(err error) error {
 		s.cond.Broadcast()
 		s.cond.L.Unlock()
 	}
+	m.pendingAccepts = nil
+	m.acceptHead, m.acceptCount = 0, 0
 	m.conn.Close()
 	m.cond.Broadcast()
+	m.acceptCond.Broadcast()
 	m.bufferCond.Broadcast()
 	return err
 }
@@ -436,7 +451,18 @@ func (m *Mux) readLoop() {
 				m.mu.Unlock()
 				return
 			}
-			// create a new stream
+			// A peer can only create streams in its own ID space. Frames
+			// for an existing stream (including replies) are handled above.
+			if h.id&1 == m.nextID&1 {
+				m.setErrLocked(fmt.Errorf("%w: peer tried to open local stream ID %v", ErrUnknownStream, h.id))
+				m.mu.Unlock()
+				return
+			}
+			if m.acceptCount == maxPendingAccepts {
+				m.setErrLocked(ErrAcceptBacklog)
+				m.mu.Unlock()
+				return
+			}
 			if len(m.streams) >= maxStreams {
 				m.setErrLocked(fmt.Errorf("exceeded concurrent stream limit (%v streams)", maxStreams))
 				m.mu.Unlock()
@@ -460,7 +486,13 @@ func (m *Mux) readLoop() {
 				m.peerHighestID = h.id
 			}
 			m.recentPeerIDs[recentPeerSlot(h.id)] = h.id
-			m.cond.Broadcast() // wake (*Mux).AcceptStream
+
+			if m.pendingAccepts == nil {
+				m.pendingAccepts = new([maxPendingAccepts]*Stream)
+			}
+			m.pendingAccepts[(m.acceptHead+m.acceptCount)%maxPendingAccepts] = stream
+			m.acceptCount++
+			m.acceptCond.Signal()
 		}
 		m.remKeepalives = maxKeepalives // not for stale frames
 		if h.flags&flagLast != 0 {
@@ -502,29 +534,33 @@ func (m *Mux) Close() error {
 	return err
 }
 
-// AcceptStream waits for and returns the next peer-initiated Stream.
+// AcceptStream waits for and returns the next peer-initiated Stream in the
+// order its opening frame was received. If the pending accept queue fills and
+// the peer opens another stream, the Mux closes with ErrAcceptBacklog.
 func (m *Mux) AcceptStream() (*Stream, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for {
-		if m.err != nil {
-			return nil, m.err
-		}
-		for _, s := range m.streams {
-			if s.needAccept {
-				s.needAccept = false
-				// if the peer already closed the stream, finish removing it
-				s.cond.L.Lock()
-				peerClosed := s.err != nil
-				s.cond.L.Unlock()
-				if peerClosed {
-					delete(m.streams, s.id)
-				}
-				return s, nil
-			}
-		}
-		m.cond.Wait()
+	for m.acceptCount == 0 && m.err == nil {
+		m.acceptCond.Wait()
 	}
+	if m.err != nil {
+		return nil, m.err
+	}
+
+	s := m.pendingAccepts[m.acceptHead]
+	m.pendingAccepts[m.acceptHead] = nil
+	m.acceptHead = (m.acceptHead + 1) % maxPendingAccepts
+	m.acceptCount--
+	s.needAccept = false
+
+	// If the peer already closed the stream, finish removing it.
+	s.cond.L.Lock()
+	peerClosed := s.err != nil
+	s.cond.L.Unlock()
+	if peerClosed {
+		delete(m.streams, s.id)
+	}
+	return s, nil
 }
 
 // DialStream creates a new Stream.
@@ -611,8 +647,9 @@ func newMux(conn net.Conn, cipher *seqCipher, settings connSettings, firstID uin
 		writeBuf:      make([]byte, 0, settings.maxFrameSize()*10),
 		covertBuf:     make([]byte, 0, settings.maxPayloadSize()*2),
 	}
-	// both conds use the same mutex
+	// All mux conds use the same mutex.
 	m.cond.L = &m.mu
+	m.acceptCond.L = &m.mu
 	m.bufferCond.L = &m.mu
 	go m.readLoop()
 	go m.writeLoop()

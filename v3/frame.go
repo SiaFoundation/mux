@@ -128,16 +128,23 @@ func (pr *packetReader) nextFrame(buf []byte) (frameHeader, []byte, bool, error)
 		return h, payload, true, nil
 	}
 
+	if len(buf) < frameHeaderSize {
+		return frameHeader{}, nil, false, io.ErrShortBuffer
+	}
 	if _, err := io.ReadFull(pr, buf[:frameHeaderSize]); err != nil {
 		return frameHeader{}, nil, false, fmt.Errorf("could not read frame header: %w", err)
 	}
 	h := decodeFrameHeader(buf[:frameHeaderSize])
-	if h.length > uint16(pr.packetSize-frameHeaderSize) {
-		return frameHeader{}, nil, false, fmt.Errorf("peer sent too-large frame (%v bytes)", h.length)
-	} else if _, err := io.ReadFull(pr, buf[:h.length]); err != nil {
+	n := int(h.length)
+	maxPayload := pr.packetSize - chachaPoly1305TagSize - frameHeaderSize
+	if n > maxPayload {
+		return frameHeader{}, nil, false, fmt.Errorf("peer sent too-large frame (%v bytes)", n)
+	} else if n > len(buf) {
+		return frameHeader{}, nil, false, io.ErrShortBuffer
+	} else if _, err := io.ReadFull(pr, buf[:n]); err != nil {
 		return frameHeader{}, nil, false, fmt.Errorf("could not read frame payload: %w", err)
 	}
-	return h, buf[:h.length], false, nil
+	return h, buf[:n], false, nil
 }
 
 func encryptPackets(buf []byte, p []byte, packetSize int, cipher *seqCipher) []byte {
