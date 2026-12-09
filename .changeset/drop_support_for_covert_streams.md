@@ -1,5 +1,5 @@
 ---
-default: major
+default: minor
 ---
 
 # Drop support for covert streams.
