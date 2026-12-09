@@ -1,4 +1,4 @@
-module go.sia.tech/mux // v1.5.5
+module go.sia.tech/mux // v1.5.6
 
 go 1.26.0
 
