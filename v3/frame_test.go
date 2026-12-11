@@ -28,13 +28,13 @@ func TestNextFramePayloadBuffer(t *testing.T) {
 				packetSize: settings.PacketSize,
 				decrypted:  encodeFrame(idLowestStream, flagFirst, payload...),
 			}
-			_, got, covert, err := pr.nextFrame(make([]byte, tt.bufSize))
+			_, got, err := pr.nextFrame(make([]byte, tt.bufSize))
 			if tt.wantErr {
 				if err == nil || errors.Is(err, io.ErrShortBuffer) != tt.shortBuffer {
 					t.Fatalf("unexpected size error: %v", err)
 				}
-			} else if err != nil || covert || !bytes.Equal(got, payload) {
-				t.Fatalf("unexpected frame: length=%d, covert=%v, err=%v", len(got), covert, err)
+			} else if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("unexpected frame: length=%d, err=%v", len(got), err)
 			}
 		})
 	}

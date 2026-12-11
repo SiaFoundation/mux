@@ -100,7 +100,6 @@ type Mux struct {
 	remKeepalives  int
 	err            error // sticky and fatal
 	writeBuf       []byte
-	covertBuf      []byte
 	bufferCond     sync.Cond // separate cond for waking a single bufferFrame
 }
 
@@ -219,26 +218,19 @@ func (m *Mux) setErrLocked(err error) error {
 	return err
 }
 
-// writeBufFor returns the buffer that frames for a regular or covert stream are
-// stored in, and the size up to which bufferFrame fills it. The caller must
-// hold m.mu.
-func (m *Mux) writeBufFor(covert bool) (buf *[]byte, maxBufSize int) {
-	if covert {
-		return &m.covertBuf, m.settings.maxPayloadSize() * 2
-	}
-	return &m.writeBuf, m.settings.maxPayloadSize() * 10
+// maxWriteBufSize is the size up to which bufferFrame fills the write buffer.
+func (m *Mux) maxWriteBufSize() int {
+	return m.settings.maxPayloadSize() * 10
 }
 
-// bufferFrame blocks until it can store a frame for s in m.writeBuf (or, for
-// covert streams, m.covertBuf). It returns early with an error if m.err or
-// s.err is set, or if s.wd passes. Close sets s.err under m.mu, so re-checking
-// s.err under m.mu guarantees that no frame can be buffered behind the
-// stream's flagLast frame.
+// bufferFrame waits for space in m.writeBuf, returning early on mux or stream
+// error or when the write deadline passes. Close sets s.err under m.mu, so
+// rechecking s.err prevents buffering a frame behind the stream's flagLast.
 func (m *Mux) bufferFrame(s *Stream, payload []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// block until we can add the frame to the buffer
-	buf, maxBufSize := m.writeBufFor(s.covert)
+	maxBufSize := m.maxWriteBufSize()
 	streamErr := func() error {
 		s.cond.L.Lock()
 		defer s.cond.L.Unlock()
@@ -246,7 +238,7 @@ func (m *Mux) bufferFrame(s *Stream, payload []byte) error {
 	}
 	var dt deadlineTimer
 	s.pendingWrites++
-	for len(*buf)+frameHeaderSize+len(payload) > maxBufSize && m.err == nil && streamErr() == nil && !deadlinePassed(s.wd) {
+	for len(m.writeBuf)+frameHeaderSize+len(payload) > maxBufSize && m.err == nil && streamErr() == nil && !deadlinePassed(s.wd) {
 		dt.wait(&m.bufferCond, s.wd)
 	}
 	s.pendingWrites--
@@ -279,29 +271,13 @@ func (m *Mux) bufferFrame(s *Stream, payload []byte) error {
 	// After all, a successful write() syscall doesn't mean that the peer
 	// actually received the data, just that the packets are sitting in a kernel
 	// buffer somewhere.
-	*buf = appendFrame(*buf, h, payload)
+	m.writeBuf = appendFrame(m.writeBuf, h, payload)
 	m.cond.Broadcast()
 
-	if s.covert {
-		// wake all other bufferFrame calls
-		//
-		// NOTE: this causes lots of spurious wakeups. Covert bandwidth is
-		// precious, though, so it's better to take a small performance hit to
-		// ensure that we're making use of whatever bandwidth is available.
-		// If it becomes a problem, we can easily add a separate sync.Cond.
-		m.bufferCond.Broadcast()
-	} else {
-		// wake at most one bufferFrame call
-		//
-		// NOTE: it's possible that we'll wake the "wrong" bufferFrame call, i.e.
-		// one whose payload is too large to fit in the buffer. This means we won't
-		// buffer any additional frames until the writeLoop flushes the buffer.
-		// Calling Broadcast instead of Signal prevents this, but also incurs a
-		// massive performance penalty when there are many concurrent streams. We
-		// could probably get the best of both worlds with a more sophisticated
-		// buffering strategy, but the current implementation is fast enough.
-		m.bufferCond.Signal()
-	}
+	// Wake at most one bufferFrame call. It may be waiting for more space
+	// than is available, in which case writes wait until writeLoop flushes.
+	// Broadcasting instead performs poorly with many concurrent streams.
+	m.bufferCond.Signal()
 	return nil
 }
 
@@ -348,18 +324,6 @@ func (m *Mux) writeLoop() {
 		if len(m.writeBuf)%m.settings.maxFrameSize() != 0 {
 			padding := m.settings.maxFrameSize() - len(m.writeBuf)%m.settings.maxFrameSize()
 			m.writeBuf = append(m.writeBuf, make([]byte, padding)...)
-			pad := m.writeBuf[len(m.writeBuf)-padding:]
-			// replace padding with covert data, if available
-			if len(m.covertBuf) > 0 && len(pad) > 1 {
-				pad[0] = 0b10 // sentinel byte; see packetReader
-				n := copy(pad[1:], m.covertBuf)
-				rest := m.covertBuf[n:]
-				// Close may have grown covertBuf past its initial capacity
-				if initCap := m.settings.maxPayloadSize() * 2; cap(m.covertBuf) > initCap && len(rest) <= initCap {
-					m.covertBuf = make([]byte, 0, initCap) // free memory
-				}
-				m.covertBuf = append(m.covertBuf[:0], rest...)
-			}
 		}
 		// split into packets and encrypt
 		//
@@ -408,7 +372,7 @@ func (m *Mux) readLoop() {
 	frameBuf := make([]byte, m.settings.maxPayloadSize())
 
 	for {
-		h, payload, covert, err := pr.nextFrame(frameBuf)
+		h, payload, err := pr.nextFrame(frameBuf)
 		if err != nil {
 			m.setErr(err)
 			return
@@ -416,7 +380,7 @@ func (m *Mux) readLoop() {
 		if h.id == idKeepalive {
 			continue // no action required
 		} else if h.id < idLowestStream {
-			m.setErr(fmt.Errorf("peer sent invalid frame ID (%v) (covert=%v, length=%v, flags=%v)", h.id, covert, h.length, h.flags))
+			m.setErr(fmt.Errorf("peer sent invalid frame ID (%v) (length=%v, flags=%v)", h.id, h.length, h.flags))
 			return
 		}
 
@@ -447,7 +411,7 @@ func (m *Mux) readLoop() {
 			}
 			// received a frame for a stream that we don't know at all
 			if h.flags&flagFirst == 0 {
-				m.setErrLocked(fmt.Errorf("%w (%v) (covert=%v, length=%v, flags=%v)", ErrUnknownStream, h.id, covert, h.length, h.flags))
+				m.setErrLocked(fmt.Errorf("%w (%v) (length=%v, flags=%v)", ErrUnknownStream, h.id, h.length, h.flags))
 				m.mu.Unlock()
 				return
 			}
@@ -478,7 +442,6 @@ func (m *Mux) readLoop() {
 				id:          h.id,
 				needAccept:  true,
 				cond:        sync.Cond{L: new(sync.Mutex)},
-				covert:      covert,
 				established: true,
 			}
 			m.streams[h.id] = stream
@@ -591,18 +554,6 @@ func (m *Mux) DialStream() *Stream {
 	return s
 }
 
-// DialCovertStream creates a new covert Stream. Covert Streams hide their
-// payloads within the padding of other Streams, making them effectively
-// invisible to traffic analysis.
-//
-// Unlike e.g. net.Dial, this does not perform any I/O; the peer will not be
-// aware of the new Stream until Write is called.
-func (m *Mux) DialCovertStream() *Stream {
-	s := m.DialStream()
-	s.covert = true
-	return s
-}
-
 // DialStreamContext creates a new Stream with the provided context. When the
 // context expires, the Stream will be closed and any pending calls will return
 // ctx.Err(). DialStreamContext spawns a goroutine whose lifetime matches that
@@ -645,7 +596,6 @@ func newMux(conn net.Conn, cipher *seqCipher, settings connSettings, firstID uin
 		nextID:        firstID,
 		remKeepalives: maxKeepalives,
 		writeBuf:      make([]byte, 0, settings.maxFrameSize()*10),
-		covertBuf:     make([]byte, 0, settings.maxPayloadSize()*2),
 	}
 	// All mux conds use the same mutex.
 	m.cond.L = &m.mu
@@ -697,7 +647,6 @@ func AcceptAnonymous(conn net.Conn, theirVersion uint8) (*Mux, error) {
 type Stream struct {
 	m             *Mux
 	id            uint32
-	covert        bool
 	needAccept    bool      // managed by Mux
 	wd            time.Time // write deadline; managed by Mux
 	pendingWrites int       // bufferFrame calls waiting on wd; managed by Mux
@@ -861,15 +810,14 @@ func (s *Stream) Close() error {
 	// NOTE: without a budget, a peer that stops reading but keeps opening
 	// streams for us to close could grow the buffer without bound. Dropping
 	// the flagLast frame instead would leave the peer with a phantom stream.
-	buf, maxBufSize := s.m.writeBufFor(s.covert)
-	if len(*buf)+frameHeaderSize > maxBufSize+maxQueuedCloseFrames*frameHeaderSize {
+	if len(s.m.writeBuf)+frameHeaderSize > s.m.maxWriteBufSize()+maxQueuedCloseFrames*frameHeaderSize {
 		return s.m.setErrLocked(ErrWriteBacklog)
 	}
 	s.m.staleCredit = min(s.m.staleCredit+maxClosedFrames, maxStaleFrames)
 	// appendFrame never grows buf, so that only Close can buffer frames beyond
 	// the capacity newMux allocates
-	*buf = slices.Grow(*buf, frameHeaderSize)
-	*buf = appendFrame(*buf, frameHeader{id: s.id, flags: flagLast}, nil)
+	s.m.writeBuf = slices.Grow(s.m.writeBuf, frameHeaderSize)
+	s.m.writeBuf = appendFrame(s.m.writeBuf, frameHeader{id: s.id, flags: flagLast}, nil)
 	s.m.cond.Broadcast() // wake writeLoop
 	return nil
 }

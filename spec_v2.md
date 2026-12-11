@@ -11,7 +11,7 @@ In brief, v2 differs from v1 as follows:
 - The shared secret is hashed before use
 - Encryption is per-packet, not per-frame
 - Nonces are sequential and implicit, not random and explicit
-- Support for "covert frames" was added
+- Support for "covert frames" was added (now deprecated)
 
 
 ## Full Spec
@@ -123,11 +123,7 @@ bytes as a 64-bit unsigned integer.
 
 ### Covert Frames
 
-A packet's padding may contain one or more *covert frames*. Covert frame data is
-present if the first byte of padding is `0x02`. After skipping this byte, the
-subsequent padding contains covert frame data.
-
-Unlike regular frames, covert frames may be split across multiple packets.
-Implementations must buffer covert data until a full covert frame can be
-decoded. After decoding the frame header, it becomes possible to determine how
-much of the remaining padding is covert data, and how much is regular padding.
+Covert frames are deprecated and must not be sent. Older implementations may
+still send covert frame data in a packet's padding, signalled by a first padding
+byte of `0x02`. Receivers must ignore the remainder of a packet's decrypted
+ciphertext whenever the next byte has its least-significant bit clear.
