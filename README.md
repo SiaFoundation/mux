@@ -44,6 +44,13 @@ io.Copy(os.Stdout, s)
 For authenticated communication, use `mux.Dial`/`mux.Accept` with a
 `crypto/ed25519` keypair.
 
+If both peers support it, the key exchange uses X-Wing (X25519 + ML-KEM-768),
+protecting recorded traffic from future quantum computers. For post-quantum
+authentication as well, use an ML-DSA-44
+([`filippo.io/mldsa`](https://pkg.go.dev/filippo.io/mldsa)) keypair instead.
+`mux.Accept` accepts multiple keys, so a listener can serve both Ed25519 and
+ML-DSA dialers.
+
 Covert streams are no longer supported. Regular streams still interoperate
 with older peers; any covert data they send in packet padding is ignored.
 
