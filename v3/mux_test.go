@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -693,23 +692,6 @@ func TestContext(t *testing.T) {
 		m2.Close()
 		t.Fatal(err)
 	}
-}
-
-type statsConn struct {
-	r, w int32
-	net.Conn
-}
-
-func (c *statsConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	atomic.AddInt32(&c.r, int32(n))
-	return n, err
-}
-
-func (c *statsConn) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
-	atomic.AddInt32(&c.w, int32(n))
-	return n, err
 }
 
 func TestIgnoreLegacyCovertPadding(t *testing.T) {
