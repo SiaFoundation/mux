@@ -24,6 +24,21 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+var anonPrivkey = ed25519.NewKeyFromSeed(make([]byte, 32))
+var anonPubkey = anonPrivkey.Public().(ed25519.PublicKey)
+
+func dialEd25519(conn net.Conn, theirKey ed25519.PublicKey) (*Mux, error) {
+	return Dial(conn, X25519, "", ed25519.SignatureSize, func(msg, sig []byte) bool {
+		return ed25519.Verify(theirKey, msg, sig)
+	})
+}
+
+func acceptEd25519(conn net.Conn, ourKey ed25519.PrivateKey) (*Mux, error) {
+	return Accept(conn, X25519, "", ed25519.SignatureSize, func(msg []byte) ([]byte, error) {
+		return ed25519.Sign(ourKey, msg), nil
+	})
+}
+
 func newTestingPair(tb testing.TB) (dialed, accepted *Mux) {
 	dialed, accepted = newTestingPairCustom(tb, nil)
 	return
@@ -55,10 +70,10 @@ func newMuxPair(tb testing.TB, dialConn, acceptConn net.Conn) (dialed, accepted 
 	errChan := make(chan error, 1)
 	go func() {
 		var err error
-		accepted, err = AcceptAnonymous(acceptConn, 3)
+		accepted, err = acceptEd25519(acceptConn, anonPrivkey)
 		errChan <- err
 	}()
-	dialed, err := DialAnonymous(dialConn)
+	dialed, err := dialEd25519(dialConn, anonPubkey)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -271,7 +286,7 @@ func TestMux(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			m, err := Accept(conn, serverKey)
+			m, err := acceptEd25519(conn, serverKey)
 			if err != nil {
 				return err
 			}
@@ -296,7 +311,7 @@ func TestMux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := Dial(conn, serverKey.Public().(ed25519.PublicKey))
+	m, err := dialEd25519(conn, serverKey.Public().(ed25519.PublicKey))
 	if err != nil {
 		t.Fatal(err)
 	}
